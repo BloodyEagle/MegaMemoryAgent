@@ -12,6 +12,7 @@ import type {
 } from "./types.js";
 import { normalizeName } from "./norm.js";
 import { looksLikeFileRefAnchor } from "./stub.js";
+import { parseJsonArrayOfStrings } from "./json-refs.js";
 import { validationClaimDigest, validationScopeDigest } from "./validation.js";
 
 /** Plan 4 (informed_by provenance slice, schema v7); v8 baselines, v11 revisions
@@ -982,13 +983,8 @@ export class KnowledgeDB {
           "UPDATE nodes SET created_via = ? WHERE id = ?"
         );
         for (const row of legacyRows) {
-          let refs: string[] | null = null;
-          try {
-            const parsed = row.file_refs ? JSON.parse(row.file_refs) : null;
-            if (Array.isArray(parsed)) refs = parsed.map(String);
-          } catch {
-            refs = null;
-          }
+          // W4.3: единый безопасный разбор file_refs (null — не массив из строк).
+          const refs = parseJsonArrayOfStrings(row.file_refs);
           backfill.run(
             looksLikeFileRefAnchor(row.summary, row.name, refs) ? "file_ref" : "agent",
             row.id

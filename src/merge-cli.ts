@@ -4,6 +4,7 @@ import pc from "picocolors";
 import { KnowledgeDB } from "./db.js";
 import { MergeEngine, stripMergeSuffix, MERGE_SUFFIX_LEFT, MERGE_SUFFIX_RIGHT } from "./merge.js";
 import { resolveConflict, listConflicts } from "./tools.js";
+import { parseJsonArrayOfStrings } from "./json-refs.js";
 import { errorBold, success, info, error, openReadonlyOrExplain } from "./cli-utils.js";
 import { resolveDbPathOrExit } from "./db-path.js";
 import type { NodeRow } from "./types.js";
@@ -173,7 +174,7 @@ export async function runConflicts(args: string[]): Promise<void> {
             kind: n.kind,
             summary: n.summary,
             why: n.why,
-            file_refs: n.file_refs ? JSON.parse(n.file_refs) : null,
+            file_refs: parseJsonArrayOfStrings(n.file_refs),
             removed_at: n.removed_at,
           })),
         })),
@@ -203,11 +204,9 @@ export async function runConflicts(args: string[]): Promise<void> {
           `     ${pc.cyan(branch)}${isRemoved ? pc.red(" [removed]") : ""}: ${pc.dim(truncSummary)}`
         );
 
-        if (node.file_refs) {
-          const refs = JSON.parse(node.file_refs) as string[];
-          if (refs.length > 0) {
-            console.log(`     ${pc.dim("files: " + refs.slice(0, 3).join(", ") + (refs.length > 3 ? ` +${refs.length - 3} more` : ""))}`);
-          }
+        const refs = parseJsonArrayOfStrings(node.file_refs) ?? [];
+        if (refs.length > 0) {
+          console.log(`     ${pc.dim("files: " + refs.slice(0, 3).join(", ") + (refs.length > 3 ? ` +${refs.length - 3} more` : ""))}`);
         }
       }
       console.log();

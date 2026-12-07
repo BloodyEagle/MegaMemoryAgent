@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { KnowledgeDB } from "./db.js";
 import { isNodeExpired } from "./db.js";
+import { parseJsonArrayOfStrings } from "./json-refs.js";
 import type { NodeRow } from "./types.js";
 
 /**
@@ -8,7 +9,8 @@ import type { NodeRow } from "./types.js";
  * source set it is derived from. Moved verbatim out of digest.ts to break the
  * digest ↔ digest-priority cycle: digest-priority only needs these helpers,
  * not the build/plan machinery in digest.ts. No reference to digest-priority
- * or tools — the module stays a leaf (db, types, node:crypto only).
+ * or tools — the module stays a leaf (db, types, node:crypto, plus the
+ * dependency-free ./json-refs helper; никакого цикла).
  */
 
 export const DIGEST_MAX_SUMMARY = 800;
@@ -57,13 +59,11 @@ function readDigestSources(db: KnowledgeDB, digestId: string): unknown {
 }
 
 /** Invalid legacy refs stay unavailable, never silently filtered into a fresh proof. */
-export function parsedSourceRefs(child: NodeRow): unknown[] | null | undefined {
+export function parsedSourceRefs(child: NodeRow): string[] | null | undefined {
   if (child.file_refs === null) return null;
   if (typeof child.file_refs !== "string") return undefined;
-  try {
-    const refs: unknown = JSON.parse(child.file_refs);
-    return Array.isArray(refs) && refs.every((ref) => typeof ref === "string") ? refs : undefined;
-  } catch { return undefined; }
+  // W4.3: единый безопасный разбор — не массив из строк читается как undefined.
+  return parseJsonArrayOfStrings(child.file_refs) ?? undefined;
 }
 
 export function sourceVersion(child: NodeRow): string | null {

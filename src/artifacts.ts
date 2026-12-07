@@ -5,6 +5,7 @@ import { spawn } from "node:child_process";
 import type { KnowledgeDB } from "./db.js";
 // 2.1.13 F2: разбор ссылок — один модуль для check_artifacts и bench.
 import { classifyRef, parseRef } from "./refs.js";
+import { parseJsonArrayOfStrings } from "./json-refs.js";
 import type {
   CheckArtifactsInput,
   CheckArtifactsOutput,
@@ -189,17 +190,8 @@ export function activeArtifactRows(
   node: { file_refs: string | null },
   rows: NodeArtifactRow[]
 ): NodeArtifactRow[] {
-  let refs: string[] = [];
-  if (node.file_refs) {
-    try {
-      const parsed: unknown = JSON.parse(node.file_refs);
-      if (Array.isArray(parsed)) {
-        refs = parsed.filter((r): r is string => typeof r === "string");
-      }
-    } catch {
-      refs = [];
-    }
-  }
+  // W4.3: единый безопасный разбор file_refs.
+  const refs = parseJsonArrayOfStrings(node.file_refs) ?? [];
   if (refs.length === 0) return [];
   const active = new Set(refs);
   return rows.filter((r) => active.has(r.ref));
@@ -271,15 +263,7 @@ export async function checkArtifacts(
     seen.add(nodeId);
     const node = db.getNode(nodeId);
     if (!node) continue;
-    let refs: string[] = [];
-    if (node.file_refs) {
-      try {
-        const parsed = JSON.parse(node.file_refs);
-        if (Array.isArray(parsed)) refs = parsed.filter((r) => typeof r === "string");
-      } catch {
-        refs = [];
-      }
-    }
+    const refs = parseJsonArrayOfStrings(node.file_refs) ?? [];
     for (const ref of refs) {
       if (output.checked >= maxFiles) {
         output.truncated = true;

@@ -37,6 +37,7 @@ import { isNodeExpired, type KnowledgeDB } from "./db.js";
 import { estimateTokens } from "./tokens.js";
 import { isUngrounded } from "./provenance.js";
 import { parseRef } from "./refs.js";
+import { parseJsonArrayOfStrings } from "./json-refs.js";
 import type {
   CompactMatch,
   NextHints,
@@ -258,12 +259,8 @@ export function collectTaskBoost(
       continue;
     }
     const testCiting = (() => {
-      try {
-        const parsed: unknown = JSON.parse(row.file_refs);
-        return Array.isArray(parsed) && parsed.some((r) => typeof r === "string" && isTestRef(r));
-      } catch {
-        return false;
-      }
+      const refs = parseJsonArrayOfStrings(row.file_refs);
+      return refs !== null && refs.some((r) => isTestRef(r));
     })();
     if (row.kind === "decision") {
       if (boost.decisions.length < caps.decisions) boost.decisions.push(node);
@@ -301,14 +298,7 @@ export function protectedCardIds(db: KnowledgeDB, cards: Array<{ id: string }>):
       protectedIds.add(card.id);
       continue;
     }
-    const refs = (() => {
-      try {
-        const parsed: unknown = JSON.parse(row.file_refs ?? "null");
-        return Array.isArray(parsed) ? parsed.filter((r): r is string => typeof r === "string") : [];
-      } catch {
-        return [];
-      }
-    })();
+    const refs = parseJsonArrayOfStrings(row.file_refs) ?? [];
     if (refs.some(isTestRef)) protectedIds.add(card.id);
   }
   // Противоречащие выводы (contradicts) не снимаются никогда (§12.4).
@@ -462,12 +452,8 @@ export function buildTaskContext(
   const placedTests = compact.some((card) => {
     const row = db.getNode(card.id);
     if (!row) return false;
-    try {
-      const parsed: unknown = JSON.parse(row.file_refs ?? "null");
-      return Array.isArray(parsed) && parsed.some((r) => typeof r === "string" && isTestRef(r));
-    } catch {
-      return false;
-    }
+    const refs = parseJsonArrayOfStrings(row.file_refs);
+    return refs !== null && refs.some((r) => isTestRef(r));
   });
 
   const supportsIncluded = liveSupportsOfPlacedDecisions(db, compact);
@@ -511,14 +497,7 @@ export function buildTaskContext(
       candidates.push({ node: r, why: `отрицательный результат по области задачи: причина в карточке (refuted)` });
     }
     for (const c of candidates) {
-      const refs = (() => {
-        try {
-          const parsed: unknown = JSON.parse(c.node.file_refs ?? "null");
-          return Array.isArray(parsed) ? parsed.filter((r): r is string => typeof r === "string") : [];
-        } catch {
-          return [];
-        }
-      })();
+      const refs = parseJsonArrayOfStrings(c.node.file_refs) ?? [];
       if (readingPlan.length >= READING_PLAN_CAP) {
         uncoveredBudgetIds.push(c.node.id);
         continue;

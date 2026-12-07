@@ -1,5 +1,6 @@
 import { createHash } from "crypto";
 import type { KnowledgeDB } from "./db.js";
+import { parseJsonArrayOfStrings } from "./json-refs.js";
 import type { EdgeRow, NodeRow } from "./types.js";
 
 /**
@@ -807,13 +808,8 @@ export function planConsolidation(input: ConsolidationPlanInput): ConsolidationP
   }
 
   for (const participant of [survivor, other]) {
-    if (participant.file_refs !== null) {
-      try {
-        const refs: unknown = JSON.parse(participant.file_refs);
-        if (!Array.isArray(refs) || refs.some(ref => typeof ref !== "string")) throw new Error("invalid refs");
-      } catch {
-        return rejectedPlan(survivor.id, other.id, base, `Unsupported file_refs payload for "${participant.id}"; nothing was written.`);
-      }
+    if (participant.file_refs !== null && parseJsonArrayOfStrings(participant.file_refs) === null) {
+      return rejectedPlan(survivor.id, other.id, base, `Unsupported file_refs payload for "${participant.id}"; nothing was written.`);
     }
   }
 

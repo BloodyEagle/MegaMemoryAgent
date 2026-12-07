@@ -2,6 +2,7 @@ import fs from "fs";
 import path from "path";
 import type { KnowledgeDB } from "./db.js";
 import { clipText } from "./text-clip.js";
+import { parseJsonArrayOfStrings } from "./json-refs.js";
 import { isNodeExpired } from "./db.js";
 import type { NodeRow } from "./types.js";
 import type {
@@ -175,15 +176,9 @@ export function resolveFileRef(db: KnowledgeDB, ref: string): NodeRow | undefine
   for (const { id } of rows) {
     const node = db.getNode(id);
     if (!node || !node.file_refs) continue;
-    let refs: unknown;
-    try {
-      refs = JSON.parse(node.file_refs);
-    } catch {
-      continue;
-    }
-    if (!Array.isArray(refs)) continue;
+    const refs = parseJsonArrayOfStrings(node.file_refs);
+    if (!refs) continue;
     for (const r of refs) {
-      if (typeof r !== "string") continue;
       if (r === ref || normalizeRef(r) === norm) return node;
     }
   }

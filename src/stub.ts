@@ -1,4 +1,15 @@
-import type { KnowledgeDB } from "./db.js";
+import { parseJsonArrayOfStrings } from "./json-refs.js";
+
+/**
+ * W4.1: узкий структурный интерфейс вместо `import type { KnowledgeDB }`.
+ * stub.ts читает только execSqlAll; привязка к классу создавала цикл
+ * db.ts ↔ stub.ts в файловом графе. KnowledgeDB структурно удовлетворяет
+ * этому интерфейсу (execSqlAll(sql, ...params): unknown[]), поэтому вызовы
+ * типа supportQualityBreakdown(db) продолжают компилироваться без импорта.
+ */
+export interface SqlQueryReader {
+  execSqlAll(sql: string, ...params: unknown[]): unknown[];
+}
 
 // ---- 2.1.9 F2: опоры-заглушки не принимаются ----
 //
@@ -15,14 +26,22 @@ export const STUB_SUMMARY_PATTERN = /file-fact node|provenance support|^file:\s/
 /** Саммари короче этого — заглушка, если в нём нет глагола-утверждения. */
 export const STUB_MAX_UNVERBED_LENGTH = 80;
 
-/** Глагол-утверждение: саммари утверждает что-то о поведении, а не называет файл. */
+/**
+ * Глагол-утверждение: саммари утверждает что-то о поведении, а не называет
+ * файл. W4.2: добавлены базовые английские глаголы — короткое саммари без
+ * глагола иначе пропускалось как «заглушка» только в русскоязычной записи.
+ */
 export const CLAIM_VERB_PATTERN =
-  /содержит|хранит|пишет|читает|считает|возвращает|блокирует|требует|кэширует|вызывает|помечает|отдаёт/i;
+  /содержит|хранит|пишет|читает|считает|возвращает|блокирует|требует|кэширует|вызывает|помечает|отдаёт|returns|stores|writes|reads|checks|validates|blocks|requires|caches|calls|marks|uses|keeps|runs|parses|rejects|enforces/i;
 
 /**
- * Проверка утверждения применяется только к kinds из decision|feature|pattern
- * (fact в схеме нет) — module это группировка, digest — серверная сводка, у
- * обоих нет собственного утверждения (2.1.9: «чего не делать»).
+ * Проверка утверждения применяется только к kinds из STUB_CHECK_KINDS —
+ * module это группировка, digest — серверная сводка, journal — оперативная
+ * запись о состоянии; у перечисленных нет собственного утверждения о поведении
+ * (2.1.9: «чего не делать»). Набор согласован с предикатом isStubSummary:
+ * предикат не проверяет только module|digest|journal, поэтому «fact» (вида,
+ * которого нет в схеме, но принимаемого историческими данными) остаётся в
+ * проверяемых — расхождения между константой и поведением нет.
  */
 export const STUB_CHECK_KINDS: ReadonlySet<string> = new Set([
   "decision",
@@ -114,18 +133,9 @@ export function isTechnicalRefAnchor(node: {
   file_refs?: string | null;
 }): boolean {
   if (node.created_via !== "file_ref") return false;
-  let refs: string[] | null = null;
-  if (node.file_refs) {
-    try {
-      const parsed = JSON.parse(node.file_refs) as unknown;
-      if (Array.isArray(parsed)) {
-        refs = parsed.filter((r): r is string => typeof r === "string");
-      }
-    } catch {
-      // unparseable refs: structure check fails, the node is not collapsed
-      refs = null;
-    }
-  }
+  // W4.3: разбор через единый хелпер — невалидный/не-строковый refs читается
+  // как «якорь не опознан» (структура не совпала), а не как падение.
+  const refs = node.file_refs ? parseJsonArrayOfStrings(node.file_refs) : null;
   return looksLikeFileRefAnchor(node.summary, node.name, refs);
 }
 
@@ -142,7 +152,7 @@ export interface SupportQualityBreakdown {
  * ручных — заглушки. Один запрос, предикат в JS: шаблон и глаголы в SQL не
  * выражаются.
  */
-export function supportQualityBreakdown(db: KnowledgeDB): SupportQualityBreakdown {
+export function supportQualityBreakdown(db: SqlQueryReader): SupportQualityBreakdown {
   const rows = db.execSqlAll(
     `SELECT nd.id, nd.summary, nd.kind, nd.created_via
      FROM edges e JOIN nodes nd ON nd.id = e.to_id
@@ -164,6 +174,6 @@ export function supportQualityBreakdown(db: KnowledgeDB): SupportQualityBreakdow
 }
 
 /** Сколько живых опор — заглушки (только ручные, created_via = 'agent'). */
-export function countStubSupports(db: KnowledgeDB): number {
+export function countStubSupports(db: SqlQueryReader): number {
   return supportQualityBreakdown(db).stubs;
 }
