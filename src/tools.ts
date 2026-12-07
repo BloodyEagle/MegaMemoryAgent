@@ -3189,7 +3189,8 @@ import type {
 
 // W4.3: ротация задач вынесена в src/task-rotation.ts (чистые функции).
 // Re-export сохраняет существующих импортёров (board.test.ts импортирует
-// taskRot из tools.js).
+// taskRot из tools.js); import даёт локальное имя для computeBoard.
+import { taskRot } from "./task-rotation.js";
 export { taskRot } from "./task-rotation.js";
 
 /** Full board: the `open` column sorted by rot, the terminal `done` fresh-first. */

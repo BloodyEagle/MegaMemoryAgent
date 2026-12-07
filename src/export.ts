@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { KnowledgeDB } from "./db.js";
+import { clipText } from "./text-clip.js";
 import type { NodeRow } from "./types.js";
 
 /**
