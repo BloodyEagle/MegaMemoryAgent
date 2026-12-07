@@ -91,6 +91,11 @@ export function buildFtsMatch(query: string, options: { any?: boolean } = {}): s
     .join(options.any ? " OR " : " ");
 }
 
+/** Escape LIKE wildcards so user text stays literal (paired with ESCAPE '\\'). */
+function escapeLike(text: string): string {
+  return text.replace(/[\\%_]/g, "\\$&");
+}
+
 /**
  * FTS channel. Trigram is consulted only for CJK tokens of >=3 chars
  * (trigram cannot index shorter strings — patch А4); short CJK queries are
@@ -116,6 +121,7 @@ export function ftsSearch(
       `SELECT n.id FROM nodes_fts f
        JOIN nodes n ON n.rowid = f.rowid
        WHERE nodes_fts MATCH ?
+         AND n.removed_at IS NULL
        ORDER BY rank
        LIMIT ?`,
       match,
@@ -131,6 +137,8 @@ export function ftsSearch(
           `SELECT n.id FROM nodes_fts_tri f
            JOIN nodes n ON n.rowid = f.rowid
            WHERE nodes_fts_tri MATCH ?
+             AND n.removed_at IS NULL
+           ORDER BY rank
            LIMIT ?`,
           match,
           limit
@@ -152,9 +160,7 @@ export function ftsSearch(
   // А5: LIKE fallback. name_norm is JS-normalized (case-insensitive for
   // cyrillic); summary/why keep the raw case-sensitive scan as a bonus.
   // Degrade gracefully on dbs without the fork column.
-  const hasNorm = (db.pragma("table_info(nodes)") as Array<{ name: string }>).some(
-    (c) => c.name === "name_norm"
-  );
+  const hasNorm = db.hasNameNormColumn;
   if (options.any) {
     // Explicit OR also applies without FTS; LIKE wildcards remain literal tokens.
     const tokens = trimmed.split(/\s+/).filter(Boolean);
@@ -162,13 +168,13 @@ export function ftsSearch(
       `(${hasNorm ? "name_norm" : "name"} LIKE ? ESCAPE '\\' OR summary LIKE ? ESCAPE '\\' OR why LIKE ? ESCAPE '\\')`
     ).join(" OR ");
     const parameters = tokens.flatMap((token) => {
-      const raw = token.replace(/[\\%_]/g, "\\$&");
-      const name = (hasNorm ? normalizeName(token) : token).replace(/[\\%_]/g, "\\$&");
+      const raw = escapeLike(token);
+      const name = escapeLike(hasNorm ? normalizeName(token) : token);
       return [`%${name}%`, `%${raw}%`, `%${raw}%`];
     });
     const rows = db.execSqlAll(
       `SELECT id FROM nodes
-       WHERE ${conditions}
+       WHERE removed_at IS NULL AND (${conditions})
        ORDER BY id
        LIMIT ?`,
       ...parameters,
@@ -177,27 +183,35 @@ export function ftsSearch(
     return rows.map((row) => ({ id: row.id, via: "fts" }));
   }
 
-  const likeRaw = `%${trimmed}%`;
+  const rawPattern = `%${escapeLike(trimmed)}%`;
   const rows = hasNorm
     ? (db.execSqlAll(
         `SELECT id FROM nodes
-         WHERE name_norm LIKE ? OR summary LIKE ? OR why LIKE ?
+         WHERE removed_at IS NULL AND (
+           name_norm LIKE ? ESCAPE '\\'
+           OR summary LIKE ? ESCAPE '\\'
+           OR why LIKE ? ESCAPE '\\'
+         )
          ORDER BY id
          LIMIT ?`,
-        `%${normalizeName(trimmed)}%`,
-        likeRaw,
-        likeRaw,
-        limit
+        `%${escapeLike(normalizeName(trimmed))}%`,
+        rawPattern,
+        rawPattern,
+        limit,
       ) as Array<{ id: string }>)
     : (db.execSqlAll(
         `SELECT id FROM nodes
-         WHERE name LIKE ? OR summary LIKE ? OR why LIKE ?
+         WHERE removed_at IS NULL AND (
+           name LIKE ? ESCAPE '\\'
+           OR summary LIKE ? ESCAPE '\\'
+           OR why LIKE ? ESCAPE '\\'
+         )
          ORDER BY id
          LIMIT ?`,
-        likeRaw,
-        likeRaw,
-        likeRaw,
-        limit
+        rawPattern,
+        rawPattern,
+        rawPattern,
+        limit,
       ) as Array<{ id: string }>);
   return rows.map((r) => ({ id: r.id, via: "fts" }));
 }

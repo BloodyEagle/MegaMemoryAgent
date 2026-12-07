@@ -166,9 +166,14 @@ export function findDuplicates(
 
   // М7: digest nodes are derived summaries — never consolidation candidates
   // (merging two digests would corrupt the derived payload).
+  // W3.3: сравниваем только векторы АКТИВНОГО поколения — узлы с вектором в
+  // старом пространстве (или без него) не должны давать ложные дубли. Нет
+  // активного поколения — берём узлы без embedding_generation (init), null.
+  const activeGen = db.getVectorGeneration()?.generation ?? null;
   const rows = db
     .getAllNodesRaw()
-    .filter((n) => n.removed_at === null && n.kind !== "digest");
+    .filter((n) => n.removed_at === null && n.kind !== "digest")
+    .filter((n) => (activeGen === null ? (n.embedding_generation ?? null) === null : n.embedding_generation === activeGen));
   const groups = new Map<string, NodeRow[]>();
   for (const row of rows) {
     const key = row.parent_id ?? "__root__";
@@ -202,6 +207,8 @@ export function findDuplicates(
           if (sim < threshold) continue;
           candidates.push(buildCandidate(group[i], group[j], sim));
           if (candidates.length >= limit) {
+            // W3.3: в малой ветке предел тоже должен быть виден вызывающему.
+            truncated += 1;
             return { candidates, candidates_truncated: truncated };
           }
         }
@@ -226,6 +233,19 @@ export function findDuplicates(
         dead.add(key);
         truncated += 1;
       }
+    };
+    // W3.3: «влезет ли пара» без побочных эффектов — проверка обоих концов
+    // до вставки (см. feedPair).
+    const fitsFor = (node: number, pair: Kept): boolean => {
+      const arr = kept.get(node) ?? [];
+      if (arr.length < MAX_CANDIDATES_PER_NODE) return true;
+      let worst = 0;
+      for (let k = 1; k < arr.length; k++) {
+        if (arr[k].sim < arr[worst].sim || (arr[k].sim === arr[worst].sim && k > worst)) {
+          worst = k;
+        }
+      }
+      return pair.sim > arr[worst].sim;
     };
     const keepFor = (node: number, pair: Kept): boolean => {
       const arr = kept.get(node) ?? [];
@@ -269,9 +289,22 @@ export function findDuplicates(
       const key = `${i}|${j}`;
       if (dead.has(key)) return;
       if (keptKeys.get(i)?.has(key) || keptKeys.get(j)?.has(key)) return;
-      // Второй keepFor при отвержении первым уже не зовётся — пара мертва
-      // в любом случае (нужна оба конца), счётчик не задвоен dead-набором.
-      keepFor(i, { key, sim, i, j }) && keepFor(j, { key, sim, i, j });
+      // W3.3: оба конца проверяем ДО вставки. Прежняя цепочка
+      // `keepFor(i) && keepFor(j)` при отказе j оставляла пару в топе i —
+      // полурешённость, где пара живёт на одном конце, но не на другом.
+      const pair = { key, sim, i, j };
+      if (!fitsFor(i, pair) || !fitsFor(j, pair)) return;
+      keepFor(i, pair);
+      if (!keepFor(j, pair)) {
+        // j вытеснил пару из-за собственного предела — откатываем вставку в i.
+        const arr = kept.get(i)!;
+        const idx = arr.findIndex((p) => p.key === key);
+        if (idx !== -1) {
+          arr.splice(idx, 1);
+          keptKeys.get(i)?.delete(key);
+        }
+        return;
+      }
     };
 
     // Есть ли в группе векторы: без них сравнение невозможно в принципе,

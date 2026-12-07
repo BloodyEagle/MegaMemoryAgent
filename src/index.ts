@@ -32,9 +32,18 @@ const HELP = buildHelp(VERSION);
 const KNOWN_COMMANDS = new Set(["install", "hooks", "serve", "stats", "merge", "conflicts", "resolve", "repair-ids", "migrate", "reembed", "consolidate", "digest", "export", "doctor", "eval", "guide", "bench", "expire", "telemetry-report", "--help", "-h", "--version", "-v"]);
 
 function parseFlags(args: string[]): { port?: number; rawPort?: string; host?: string } {
-  const portIdx = args.indexOf("--port");
-  const rawPort = portIdx !== -1 && args[portIdx + 1] ? args[portIdx + 1] : undefined;
-  const port = rawPort ? parseInt(rawPort, 10) : undefined;
+  // W3.3: строгий разбор --port — поддержка `--port=N`, отказ на пустом
+  // значении и на нечисловых суффиксах («4321abc»). parseInt ранее молча
+  // превращал «4321abc» в 4321, а `--port` без значения — в дефолт.
+  let rawPort: string | undefined;
+  const eqIdx = args.findIndex((token) => token.startsWith("--port="));
+  if (eqIdx !== -1) {
+    rawPort = args[eqIdx].slice("--port=".length);
+  } else {
+    const portIdx = args.indexOf("--port");
+    if (portIdx !== -1) rawPort = args[portIdx + 1];
+  }
+  const port = rawPort !== undefined && /^\d+$/.test(rawPort) ? parseInt(rawPort, 10) : undefined;
   const hostIdx = args.indexOf("--host");
   const host = hostIdx !== -1 && args[hostIdx + 1] ? args[hostIdx + 1] : undefined;
   return { port, rawPort, host };
@@ -94,7 +103,9 @@ switch (cmd) {
     }
 
     const { runServe } = await import("./web.js");
-    await runServe(port, host);
+    // W2.2: пробрасываем CLI-аргументы, чтобы --db работал и когда флаги
+    // стоят до подкоманды (`megamemory --db <path> serve`).
+    await runServe(port, host, commandArgs);
     break;
   }
 

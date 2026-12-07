@@ -225,7 +225,7 @@ export class KnowledgeDB {
 
   private _hasNameNormColumn: boolean | undefined;
 
-  private get hasNameNormColumn(): boolean {
+  get hasNameNormColumn(): boolean {
     if (this._hasNameNormColumn === undefined) {
       const cols = this.db.pragma("table_info(nodes)") as Array<{ name: string }>;
       this._hasNameNormColumn = cols.some((c) => c.name === "name_norm");
@@ -280,52 +280,37 @@ export class KnowledgeDB {
     }
 
     this.db = new Database(dbPath);
-    // Guard every opening, including autoMigrate:false, before persistent PRAGMAs.
     this.dbFile = path.resolve(dbPath);
-    this.db.pragma("query_only = ON");
+    // W2.5: единый guard на весь пост-открытия init. Любой сбой (включая
+    // UpstreamSchemaError) закрывает соединение — иначе нативный хендл держит
+    // файл (на Windows он не удаляется, пока хендл жив). Дубли dbFile и
+    // повторный query_only = ON убраны.
     try {
-      this.assertSupportedVersion();
-    } catch (err) {
-      this.db.close();
-      throw err;
-    }
-    if (!readonly) this.db.pragma("query_only = OFF");
-    if (readonly) {
-      // libsql 0.5.x игнорирует И опцию конструктора readonly: true, И
-      // fileMustExist (план 11: INSERT через «readonly»-соединение проходит,
-      // несуществующий путь открывается как пустая база). Единственная
-      // работающая гарантия на уровне соединения в этом биндинге —
-      // PRAGMA query_only = ON: все записи отклоняются SQLITE_READONLY
-      // «attempt to write a readonly database». Проверено зондом плана 11,
-      // поведение покрыто тестами (fixtures-readonly.test.ts). Не
-      // «упрощать» обратно на opts конструктора — молчаливая запись в
-      // эталонные фикстуры. journal_mode не трогаем: переключение пишет
-      // заголовок.
+      // Guard every opening, including autoMigrate:false, before persistent PRAGMAs.
       this.db.pragma("query_only = ON");
-    }
-    this.dbFile = path.resolve(dbPath);
-    // R01: autoMigrate:false also defers persistent PRAGMAs until
-    // runPendingMigrations(), so a migration consumer can snapshot before
-    // the first write. Normal RW startup retains WAL + NORMAL behavior.
-    if (!readonly && opts.autoMigrate !== false) {
-      this.db.pragma("journal_mode = WAL");
-    }
-    this.db.pragma("foreign_keys = ON");
-    this.db.pragma("busy_timeout = 5000");
-    if (!readonly && opts.autoMigrate !== false) {
-      this.db.pragma("synchronous = NORMAL");
-    }
-    // migrate --apply opens raw upstream without constructor migrations.
-    if (opts.autoMigrate === false) return;
-    if (readonly) {
-      // План 11: readonly-соединение мигрировать не может — молчаливый пропуск
-      // «схема помоложе» означало бы чтение чужими запросами. Явная ошибка
-      // отправляет на копию + migrate --apply (или перегенерацию фикстуры).
-      // План 13.1 (F1): в тексте — готовая команда с путём; совет migrate
-      // не выдаётся повреждённой базе (quick_check идёт раньше совета —
-      // миграция не починит битый файл). Ошибка покидает конструктор вместе
-      // с закрытым соединением — иначе нативный хендл держит файл до GC.
-      try {
+      this.assertSupportedVersion();
+      if (!readonly) this.db.pragma("query_only = OFF");
+      // R01: autoMigrate:false also defers persistent PRAGMAs until
+      // runPendingMigrations(), so a migration consumer can snapshot before
+      // the first write. Normal RW startup retains WAL + NORMAL behavior.
+      if (!readonly && opts.autoMigrate !== false) {
+        this.db.pragma("journal_mode = WAL");
+      }
+      this.db.pragma("foreign_keys = ON");
+      this.db.pragma("busy_timeout = 5000");
+      if (!readonly && opts.autoMigrate !== false) {
+        this.db.pragma("synchronous = NORMAL");
+      }
+      // migrate --apply opens raw upstream without constructor migrations.
+      if (opts.autoMigrate === false) return;
+      if (readonly) {
+        // План 11: readonly-соединение мигрировать не может — молчаливый пропуск
+        // «схема помоложе» означало бы чтение чужими запросами. Явная ошибка
+        // отправляет на копию + migrate --apply (или перегенерацию фикстуры).
+        // План 13.1 (F1): в тексте — готовая команда с путём; совет migrate
+        // не выдаётся повреждённой базе (quick_check идёт раньше совета —
+        // миграция не починит битый файл). Ошибка покидает конструктор вместе
+        // с закрытым соединением — иначе нативный хендл держит файл до GC.
         const version = this.getUserVersion();
         if (version < SCHEMA_VERSION) {
           const damaged = this.quickCheckDetail();
@@ -360,19 +345,19 @@ export class KnowledgeDB {
               `Обнови пакет: npm install -g @bloodyeagle/megamemory@latest.`
           );
         }
-      } catch (err) {
-        try {
-          this.db.close();
-        } catch {
-          /* уже закрыта — не важнее ошибки, из-за которой закрываем */
-        }
-        throw err;
+        return;
       }
-      return;
+      this.assertSchemaOpenable();
+      this.migrate();
+      this.backfillCreatedViaV2();
+    } catch (err) {
+      try {
+        this.db.close();
+      } catch {
+        /* уже закрыта — не важнее ошибки, из-за которой закрываем */
+      }
+      throw err;
     }
-    this.assertSchemaOpenable();
-    this.migrate();
-    this.backfillCreatedViaV2();
   }
 
   /**
@@ -1134,7 +1119,14 @@ export class KnowledgeDB {
           this.db.exec("COMMIT");
           return result;
         } catch (err) {
-          this.db.exec("ROLLBACK");
+          // W3.2: ROLLBACK не должен затирать исходную ошибку. Если COMMIT уже
+          // откатил транзакцию (или она неактивна), повторный ROLLBACK бросил бы
+          // свое исключение и маскировал бы первопричину.
+          try {
+            this.db.exec("ROLLBACK");
+          } catch {
+            /* транзакция уже неактивна — сохраняем исходный err */
+          }
           this.invalidateReadiness();
           throw err;
         }
@@ -2918,16 +2910,47 @@ export class KnowledgeDB {
     return Number((this.db.prepare("SELECT COUNT(*) AS n FROM nodes WHERE removed_at IS NULL AND status='active' AND COALESCE(epistemic_status,'') NOT IN ('refuted','abandoned') AND (valid_until IS NULL OR julianday(valid_until)>=julianday('now'))").get() as { n: number }).n);
   }
 
-  getNodesNeedingReembed(snapshot: VectorGeneration, limit: number): NodeRow[] {
-    const eligible = this.db.prepare("SELECT * FROM nodes WHERE removed_at IS NULL AND status='active' AND COALESCE(epistemic_status,'') NOT IN ('refuted','abandoned') AND (valid_until IS NULL OR julianday(valid_until)>=julianday('now')) ORDER BY rowid").all() as NodeRow[];
-    const valid = new Set(this.getAllActiveNodesWithEmbeddings(snapshot).map(node => node.id));
-    return eligible.filter(node => !valid.has(node.id)).slice(0, limit);
+  getNodesNeedingReembed(snapshot: VectorGeneration, limit: number): Array<Pick<NodeRow, "id" | "name" | "kind" | "summary">> {
+    // W3.1: кандидатов выбираем в SQL (тот же предикат, что getReembedEligibleCount),
+    // не загружая BLOB уже обработанных узлов и не строя O(N²) пересечение в JS.
+    // nodes.embedding — источник вектора; узел без пары в nodes_vec подлежит
+    // reembed после переоткрытия базы (иначе процесс завис бы навсегда).
+    void snapshot;
+    return this.db.prepare(
+      `SELECT id, name, kind, summary, status, valid_until, removed_at, epistemic_status, status_scope
+       FROM nodes
+       WHERE removed_at IS NULL AND status='active'
+         AND COALESCE(epistemic_status,'') NOT IN ('refuted','abandoned')
+         AND (valid_until IS NULL OR julianday(valid_until)>=julianday('now'))
+         AND (embedding IS NULL OR embedding_generation IS NULL OR embedding_generation != ?)
+       ORDER BY rowid
+       LIMIT ?`
+    ).all(this.getVectorGeneration()?.generation ?? -1, limit) as NodeRow[];
+  }
+
+  /**
+   * Единый предикат векторной годности (W1.1): узел должен быть живым,
+   * активным, непросроченным и не refuted/abandoned. Извлечён из
+   * publishNodeEmbedding / getAllActiveNodesWithEmbeddings / getNodesNeedingReembed,
+   * чтобы create/update_concept принимали решение по той же формуле.
+   */
+  isVectorEligibleNode(node: { status?: string | null; valid_until?: string | null; removed_at?: string | null; epistemic_status?: string | null }, now: Date = new Date()): boolean {
+    return node.removed_at === null &&
+      (node.status ?? "active") === "active" &&
+      !isNodeExpired(node, now) &&
+      !["refuted", "abandoned"].includes(node.epistemic_status ?? "");
+  }
+
+  /** Сброс векторных колонок узла и теневой копии (для негодных состояний). */
+  clearNodeVector(id: string): void {
+    this.db.prepare("UPDATE nodes SET embedding=NULL, embedding_generation=NULL WHERE id=?").run(id);
+    this.deleteVector(id);
   }
 
   publishNodeEmbedding(expected: VectorGeneration & { id: string; name: string; kind: string; summary: string }, buffer: Buffer): boolean {
     return this.runInTransaction(() => {
       const active = this.getVectorGeneration(), node = this.getNode(expected.id);
-      if (!active || !node || active.generation !== expected.generation || active.model !== expected.model || !sameVectorProfile(active.profile, expected.profile) || node.name !== expected.name || node.kind !== expected.kind || node.summary !== expected.summary || (node.status ?? 'active') !== 'active' || isNodeExpired(node) || ['refuted','abandoned'].includes(node.epistemic_status ?? '')) return false;
+      if (!active || !node || active.generation !== expected.generation || active.model !== expected.model || !sameVectorProfile(active.profile, expected.profile) || node.name !== expected.name || node.kind !== expected.kind || node.summary !== expected.summary || !this.isVectorEligibleNode(node)) return false;
       const dim = buffer.length / 4;
       if (!Number.isSafeInteger(dim) || dim <= 0 || (active.dim > 0 && active.dim !== dim)) throw new Error("Invalid embedding dimension");
       let norm = 0;
@@ -2938,14 +2961,7 @@ export class KnowledgeDB {
         this.setMetaValue("embed_profile", JSON.stringify({ ...JSON.parse(active.profile), dim }));
       }
       this.db.prepare("UPDATE nodes SET embedding=@embedding, embedding_generation=@generation WHERE id=@id").run({ embedding: buffer, generation: active.generation, id: expected.id });
-      if (this.vectorTableReady(dim)) {
-        const type = (this.db.pragma("table_info(nodes_vec)") as Array<{ name: string; type: string }>).find(column => column.name === 'embedding')?.type;
-        const nativeDim = Number(/F32_BLOB\((\d+)\)/i.exec(type ?? '')?.[1]);
-        if (nativeDim === dim) {
-          const values = Array.from({ length: dim }, (_, i) => buffer.readFloatLE(i * 4));
-          this.db.prepare("INSERT INTO nodes_vec(id,embedding,generation) VALUES (?,vector32(?),?) ON CONFLICT(id) DO UPDATE SET embedding=excluded.embedding,generation=excluded.generation").run(expected.id, JSON.stringify(values), active.generation);
-        }
-      }
+      this.upsertVector(expected.id, buffer, active.generation);
       return true;
     });
   }
@@ -2989,7 +3005,7 @@ export class KnowledgeDB {
       .prepare(
         `SELECT id, name, kind, summary, why, file_refs, parent_id,
                 created_by_task, created_at, updated_at, removed_at, removed_reason,
-                merge_group, needs_merge, source_branch, merge_timestamp${this.hasStatusColumn ? ", status, valid_from, valid_until" : ""}${this.hasEpistemicColumns ? ", epistemic_status, status_scope" : ""}${this.hasTaskColumns ? ", task_state, due_at" : ""}${this.hasClaimColumns ? ", claim_digest, claim_digest_at" : ""}${this.hasCreatedViaColumn ? ", created_via" : ""}${this.getUserVersion() === 14 ? ", validation_claim_digest, validation_scope_digest" : ""}
+                merge_group, needs_merge, source_branch, merge_timestamp${this.hasStatusColumn ? ", status, valid_from, valid_until" : ""}${this.hasEpistemicColumns ? ", epistemic_status, status_scope" : ""}${this.hasTaskColumns ? ", task_state, due_at" : ""}${this.hasClaimColumns ? ", claim_digest, claim_digest_at" : ""}${this.hasCreatedViaColumn ? ", created_via" : ""}${this.getUserVersion() >= 14 ? ", validation_claim_digest, validation_scope_digest" : ""}
          FROM nodes WHERE removed_at IS NULL ORDER BY name`
       )
       .all() as Array<Omit<NodeRow, "embedding">>;
@@ -3668,8 +3684,8 @@ export class KnowledgeDB {
     const viaParams = this.hasCreatedViaColumn ? ", @created_via" : "";
     const taskCols = this.hasTaskColumns ? ", task_state, due_at" : "";
     const taskParams = this.hasTaskColumns ? ", @task_state, @due_at" : "";
-    const columns14 = this.getUserVersion() === 14 ? ", validation_claim_digest, validation_scope_digest, embedding_generation" : "";
-    const params14 = this.getUserVersion() === 14 ? ", @validation_claim_digest, @validation_scope_digest, @embedding_generation" : "";
+    const columns14 = this.getUserVersion() >= 14 ? ", validation_claim_digest, validation_scope_digest, embedding_generation" : "";
+    const params14 = this.getUserVersion() >= 14 ? ", @validation_claim_digest, @validation_scope_digest, @embedding_generation" : "";
     const stmt = this.db.prepare(`
       INSERT INTO nodes (id, name, kind, summary, why, file_refs, parent_id, created_by_task,
         created_at, updated_at, removed_at, removed_reason, embedding,
@@ -4192,18 +4208,30 @@ export class KnowledgeDB {
     return true;
   }
 
-  /** Upsert the native vector copy (buffer = float32 bytes). */
-  upsertVector(id: string, buffer: Buffer): void {
+  /**
+   * Upsert the native vector copy (buffer = float32 bytes). `generation` —
+   * поколение, которое пишется вместе с вектором; null сохраняет прежнее
+   * поведение (теневая копия без поколения, для тестов low-level записи).
+   * Единственный писатель nodes_vec в продукте: create/update/resolve/digest
+   * идут через publishNodeEmbedding, который вызывает этот метод.
+   */
+  upsertVector(id: string, buffer: Buffer, generation: number | null = null): void {
     const dim = buffer.length / Float32Array.BYTES_PER_ELEMENT;
     if (!this.vectorTableReady(dim)) return;
+    const type = (this.db.pragma("table_info(nodes_vec)") as Array<{ name: string; type: string }>).find(column => column.name === 'embedding')?.type;
+    const nativeDim = Number(/F32_BLOB\((\d+)\)/i.exec(type ?? '')?.[1]);
+    if (nativeDim !== dim) return;
     // buffer may be a pooled Buffer with unaligned byteOffset — copy via ArrayBuffer.slice
     const clean = buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength);
     const json = JSON.stringify([...new Float32Array(clean)]);
+    const generationColumn = generation === null ? "" : ", generation";
+    const generationParam = generation === null ? "" : ", ?";
+    const generationValue = generation === null ? [] : [generation];
     this.db
       .prepare(
-        "INSERT INTO nodes_vec (id, embedding) VALUES (?, vector32(?)) ON CONFLICT(id) DO UPDATE SET embedding = vector32(?)"
+        `INSERT INTO nodes_vec (id, embedding${generationColumn}) VALUES (?, vector32(?)${generationParam}) ON CONFLICT(id) DO UPDATE SET embedding = vector32(?)${generation === null ? "" : ", generation = excluded.generation"}`
       )
-      .run(id, json, json);
+      .run(id, json, ...generationValue, json);
   }
 
   deleteVector(id: string): void {
@@ -4240,18 +4268,35 @@ export class KnowledgeDB {
     const active = this.getVectorGeneration();
     if (!active || (snapshot && (snapshot.generation !== active.generation || snapshot.profile !== active.profile || snapshot.model !== active.model))) return null;
     if (!this.vectorSupportOk() || !this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='nodes_vec'").get()) return null;
-    const candidates = this.getAllActiveNodesWithEmbeddings(active);
-    if (candidates.length === 0) return [];
     const nativeType = (this.db.pragma("table_info(nodes_vec)") as Array<{ name: string; type: string }>).find(column => column.name === 'embedding')?.type;
     if (Number(/F32_BLOB\((\d+)\)/i.exec(nativeType ?? '')?.[1]) !== active.dim) return null;
-    const placeholders = candidates.map(() => '?').join(',');
+    // W3.1: активные/неудалённые/непросроченные строки фильтруем в SQL-JOIN,
+    // а не через getAllActiveNodesWithEmbeddings + `v.id IN (?,…)` — на >1100
+    // узлах это превышало лимит 999 SQL-переменных. Число ожидаемых строк
+    // сверяем дешёвым COUNT(*).
+    const expected = (this.db.prepare(
+      `SELECT COUNT(*) AS n FROM nodes n
+       WHERE n.removed_at IS NULL AND n.status='active' AND n.embedding IS NOT NULL AND n.embedding_generation=?
+         AND COALESCE(n.epistemic_status,'') NOT IN ('refuted','abandoned')
+         AND (n.valid_until IS NULL OR julianday(n.valid_until)>=julianday('now'))`
+    ).get(active.generation) as { n: number }).n;
+    if (expected === 0) return [];
     let rows: Array<{ id: string; generation: number | null; d: number }>;
     try {
-      rows = this.db.prepare(`SELECT v.id,v.generation,vector_distance_cos(v.embedding,vector32(?)) AS d FROM nodes_vec v JOIN nodes n ON n.id=v.id WHERE v.generation=? AND n.embedding_generation=? AND n.embedding IS NOT NULL AND n.removed_at IS NULL AND v.id IN (${placeholders}) ORDER BY d,v.id`).all(queryJson, active.generation, active.generation, ...candidates.map(node => node.id)) as typeof rows;
+      rows = this.db.prepare(
+        `SELECT v.id,v.generation,vector_distance_cos(v.embedding,vector32(?)) AS d
+         FROM nodes_vec v JOIN nodes n ON n.id=v.id
+         WHERE v.generation=? AND n.embedding_generation=? AND n.embedding IS NOT NULL AND n.removed_at IS NULL
+           AND n.status='active' AND COALESCE(n.epistemic_status,'') NOT IN ('refuted','abandoned')
+           AND (n.valid_until IS NULL OR julianday(n.valid_until)>=julianday('now'))
+         ORDER BY d,v.id`
+      ).all(queryJson, active.generation, active.generation) as typeof rows;
     } catch { return null; }
-    const allowed = new Set(candidates.map(node => node.id));
-    const current = rows.filter(row => allowed.has(row.id) && row.generation === active.generation && Number.isFinite(row.d));
-    if (current.length !== allowed.size) return null;
+    const current = rows.filter(row => row.generation === active.generation && Number.isFinite(row.d));
+    // Теневой таблица обязана быть заполнена для КАЖДОГО векторного узла —
+    // иначе часть совпадений молча теряется (JS-фолбэк не спасёт: он получил бы
+    // неполный top-k).
+    if (current.length !== expected) return null;
     return current.slice(0, limit).map(row => ({ id: row.id, similarity: 1 - row.d }));
   }
 
@@ -4267,11 +4312,16 @@ export class KnowledgeDB {
   ): { status: string; valid_until: string | null } {
     const rank = (s?: string): number => (s === "superseded" ? 2 : s === "deprecated" ? 1 : 0);
     const status = rank(a.status) >= rank(b.status) ? (a.status ?? "active") : (b.status ?? "active");
-    const valid_until =
-      [a.valid_until, b.valid_until]
-        .filter((v): v is string => Boolean(v))
-        .sort()
-        .pop() ?? null;
+    // W3.2: «позднее» для valid_until — по фактическому времени (Date.parse),
+    // а не лексикографически: разные часовые пояса (+05:00 vs Z) иначе
+    // сравниваются неверно. Неразбираемая дата → фолбэк на строку.
+    const values = [a.valid_until, b.valid_until].filter((v): v is string => Boolean(v));
+    const later = (x: string, y: string): string => {
+      const tx = Date.parse(x), ty = Date.parse(y);
+      if (!Number.isNaN(tx) && !Number.isNaN(ty)) return tx >= ty ? x : y;
+      return x >= y ? x : y;
+    };
+    const valid_until = values.length === 0 ? null : values.reduce(later);
     return { status, valid_until };
   }
 

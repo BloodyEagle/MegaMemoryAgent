@@ -98,6 +98,7 @@ function runAdapter(
       child = spawn(process.execPath, [cfg.graph_tool, ...args], {
         cwd: cfg.repo_root,
         stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
       });
     } catch (err) {
       resolve({ ok: false, error: err instanceof Error ? err.message : String(err) });

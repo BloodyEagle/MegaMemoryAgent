@@ -239,10 +239,13 @@ function listenWithRetry(
   });
 }
 
-export async function runServe(port: number, host = "127.0.0.1"): Promise<void> {
+export async function runServe(port: number, host = "127.0.0.1", commandArgs: string[] = process.argv.slice(3)): Promise<void> {
   // serve и MCP — единственные, кому законно создавать базу: первая установка
   // ещё не имеет knowledge.db, её нельзя встречать ошибкой.
-  const dbPath = resolveDbPathOrExit(process.argv.slice(3), { allowCreate: true });
+  // W2.2: путь берём из переданных CLI-аргументов (командной строки), а не из
+  // process.argv.slice(3) — иначе `megamemory --db <path> serve` открывал базу
+  // по умолчанию, игнорируя --db.
+  const dbPath = resolveDbPathOrExit(commandArgs, { allowCreate: true });
 
   let db: KnowledgeDB;
 
@@ -959,26 +962,47 @@ export async function runServe(port: number, host = "127.0.0.1"): Promise<void> 
         }
       }
 
-      const results = await understand(db, { query, top_k: topK });
-      // compact mode (fork default) returns rows in `compact` with a budget
-      // meta; map them back onto `matches` so the explorer keeps one shape.
-      const matches =
-        results.compact ??
-        results.matches.map((m) => ({
-          id: m.id,
-          name: m.name,
-          kind: m.kind,
-          status: m.status,
-          epistemic_status: m.epistemic_status,
-          status_scope: m.status_scope,
-          valid_until: m.valid_until,
-          expired: m.expired,
-          refuted_reason: m.refuted_reason,
-          summary: m.summary,
-          file_refs: m.file_refs,
-          similarity: m.similarity,
-          via: m.via,
-        }));
+      const results = await understand(db, { query, top_k: topK, mode: "compact" });
+      // W2.2: compact отдаёт карточки в `compact` (бюджет может урезать их до
+      // нескольких) плюс discovery-`candidates`. Чтобы top_k до 50 реально
+      // работал и соответствовал meta.returned, дораскрываем candidates до
+      // top_k тем же сокращённым набором полей (summary_short как summary).
+      const matches = (results.compact ?? []).map((m) => ({
+        id: m.id,
+        name: m.name,
+        kind: m.kind,
+        status: m.status,
+        epistemic_status: m.epistemic_status,
+        status_scope: m.status_scope,
+        valid_until: m.valid_until,
+        expired: false,
+        refuted_reason: m.refuted_reason,
+        summary: m.summary ?? m.name,
+        file_refs: m.file_refs,
+        similarity: m.similarity,
+        via: m.via,
+      }));
+      const seen = new Set(matches.map((m) => m.id));
+      for (const c of results.candidates ?? []) {
+        if (matches.length >= topK) break;
+        if (seen.has(c.id)) continue;
+        seen.add(c.id);
+        matches.push({
+          id: c.id,
+          name: c.name,
+          kind: c.kind,
+          status: "active",
+          epistemic_status: c.epistemic_status ?? null,
+          status_scope: null,
+          valid_until: null,
+          expired: false,
+          refuted_reason: null,
+          summary: c.summary_short ?? c.name,
+          file_refs: null,
+          similarity: c.score,
+          via: c.via,
+        });
+      }
       json(res, {
         matches,
         meta: results.meta ?? null,
@@ -1023,8 +1047,11 @@ export async function runServe(port: number, host = "127.0.0.1"): Promise<void> 
       // HTTP headers must stay ASCII: provide a sanitized fallback name
       // plus an RFC 5987 filename* with the full unicode slug.
       const slug = node.id.split("/").join("-");
-      const asciiName =
-        slug.replace(/[^a-zA-Z0-9._-]/g, "").replace(/^-+/, "") || "node.md";
+      // W2.2: ASCII-имя — только безопасный base + ".md" (иначе кириллический
+      // id давал filename="node.md" рядом с полным filename*). Полный unicode
+      // slug уезжает в filename* как раньше.
+      const base = slug.replace(/[^a-zA-Z0-9._-]/g, "").replace(/^-+/, "");
+      const asciiName = base ? `${base}.md` : "node.md";
       const utf8Name = encodeURIComponent(slug + ".md");
       res.writeHead(200, {
         "Content-Type": "text/markdown; charset=utf-8",
@@ -1439,8 +1466,10 @@ export async function runServe(port: number, host = "127.0.0.1"): Promise<void> 
       console.error(pc.red(`  Web request failed: ${message}`));
       if (res.destroyed || res.writableEnded) return;
       if (res.headersSent) { res.destroy(); return; }
-      json(res, { error: err instanceof URIError || err instanceof TypeError ? "Malformed URL" : "Internal server error" },
-        err instanceof URIError || (err instanceof TypeError && (err as NodeJS.ErrnoException).code === "ERR_INVALID_URL") ? 400 : 500);
+      // W2.2: один флаг на статус и тело — иначе не-URL TypeError отдавал
+      // 500 с телом «Malformed URL» (рассогласование статуса и сообщения).
+      const isInvalidUrl = err instanceof URIError || (err instanceof TypeError && (err as NodeJS.ErrnoException).code === "ERR_INVALID_URL");
+      json(res, { error: isInvalidUrl ? "Malformed URL" : "Internal server error" }, isInvalidUrl ? 400 : 500);
     });
   });
 

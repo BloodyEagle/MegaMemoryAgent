@@ -180,11 +180,18 @@ export function applyIdRepair(
  * source is opened readonly and is never written by this call.
  */
 export function snapshotDb(sourcePath: string, destinationPath: string): void {
+  // W2.5: libsql игнорирует fileMustExist и открывает несуществующий путь как
+  // пустую базу — VACUUM INTO создал бы пустой файл и выглядел бы успешным
+  // снапшотом. Проверяем существование до открытия.
+  if (!fs.existsSync(sourcePath)) {
+    throw new Error(`snapshotDb: источник не найден: ${sourcePath}`);
+  }
   const source = new Database(sourcePath, {
     readonly: true,
     fileMustExist: true,
   });
   try {
+    source.pragma("query_only = ON");
     source.pragma("busy_timeout = 5000");
     // exec, not prepare().run(): a retained Statement object keeps the
     // Windows file handle alive until GC, which a short-lived CLI never

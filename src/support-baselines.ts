@@ -219,11 +219,15 @@ export function computeSupportCheck(
   // The bytes are charged via consume before hashing; when they do not fit,
   // the verdict is `incomplete`, never a clean verdict over a skipped claim.
   let claimChanged = false;
+  // W3.3: дайджест саммари решения считается ОДИН раз до цикла — с учётом
+  // бюджета (как и при первом consume выше), а не на каждом ребре.
+  let currentDecisionClaim: string | null = null;
   if (claimAnchor !== null) {
     if (!budget.consume(Buffer.byteLength(node.summary, "utf8"))) {
       exhausted = true;
     } else {
-      claimChanged = claimAnchor !== claimDigestOf(node.summary);
+      currentDecisionClaim = claimDigestOf(node.summary);
+      claimChanged = claimAnchor !== currentDecisionClaim;
     }
   }
 
@@ -274,7 +278,7 @@ export function computeSupportCheck(
       const anchor = rowsForAnchor(edge.other_id, edgeKey);
       const compatible =
         anchor !== null && anchor.format_version === BASELINE_FORMAT_VERSION &&
-        anchor.decision_claim_digest === claimDigestOf(node.summary);
+        anchor.decision_claim_digest === currentDecisionClaim;
       const support = compatible ? db.getNode(edge.other_id) : undefined;
       // Bytes are charged for what is actually read: payload texts for a
       // compatible pair, nothing for an unknown one (F2). 2.1.2 F8: a
@@ -317,12 +321,16 @@ export function computeSupportCheck(
             exhausted = true;
             break;
           }
-          const currentArtifacts = artifactsDigestOf(activeArtifactRows(support, artRows));
+          const activeRows = activeArtifactRows(support, artRows);
+          const currentArtifacts = artifactsDigestOf(activeRows);
           if (currentArtifacts !== anchor.artifacts_digest) {
             artifactChanged = true;
             artifactChangedTotal += 1;
-            // ≤3 newest divergences — warning text, not a report.
-            artifactPreviews = artRows
+            // ≤3 newest divergences — warning text, not a report. Превью
+            // строим на том же АКТИВНОМ наборе, что и дайджест (K-11):
+            // иначе в тексте могли бы быть отозванные ссылки, которых в
+            // сравнении уже нет.
+            artifactPreviews = activeRows
               .filter((r) => r.changed_at !== null)
               .sort((a, b) => (a.changed_at! < b.changed_at! ? 1 : -1))
               .slice(0, 3)

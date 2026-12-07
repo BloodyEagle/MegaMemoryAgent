@@ -203,7 +203,12 @@ describe("C1 explicit keyword match", () => {
     insertNode(db, "beta", "Beta", "beta");
     insertNode(db, "other", "Other", "unrelated");
     db.execSql("DROP TABLE nodes_fts");
-    if (!hasNorm) vi.spyOn(db, "pragma").mockReturnValue([]);
+    // W1.3: hasNameNormColumn кешируется в insertNode ДО установки шпиона,
+    // поэтому подменяем сам геттер на экземпляре — иначе ветка «без name_norm»
+    // (hasNorm=false) не выполнялась и покрытие терялось.
+    if (!hasNorm) {
+      Object.defineProperty(db, "hasNameNormColumn", { configurable: true, get: () => false });
+    }
     expect(ftsSearch(db, "alpha beta", 5)).toEqual([]);
     expect(ftsSearch(db, "alpha beta", 5, { any: false })).toEqual([]);
     expect(ftsSearch(db, "alpha beta", 5, { any: true }).map((hit) => hit.id))

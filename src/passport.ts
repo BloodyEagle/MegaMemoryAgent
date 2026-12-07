@@ -155,7 +155,7 @@ function parseFileRefsJson(raw: string | null | undefined): string[] {
 /** `git rev-parse --verify HEAD` в корне; null — не репозиторий/нет git. */
 function gitHeadAt(cwd: string): Promise<string | null> {
   return new Promise((resolve) => {
-    const child = spawn("git", ["rev-parse", "--verify", "HEAD"], { cwd });
+    const child = spawn("git", ["rev-parse", "--verify", "HEAD"], { cwd, windowsHide: true });
     const chunks: Buffer[] = [];
     const timer = setTimeout(() => child.kill(), 10_000);
     child.stdout.on("data", (chunk: Buffer) => chunks.push(chunk));

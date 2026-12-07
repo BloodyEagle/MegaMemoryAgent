@@ -158,11 +158,20 @@ function normalizeRef(ref: string): string {
  * same node.
  */
 export function resolveFileRef(db: KnowledgeDB, ref: string): NodeRow | undefined {
-  const rows = db.execSqlAll(
-    "SELECT id FROM nodes WHERE removed_at IS NULL AND file_refs LIKE ? ORDER BY LENGTH(id), id",
-    `%"${ref}"%`
-  ) as Array<{ id: string }>;
+  // W2.4: предфильтр строим по БАЗОВОМУ имени нормализованной ссылки — иначе
+  // хранимые `path:lines` (например "src/a.ts:10-20") и `\`-пути не попадали
+  // в выборку, а также экранируем LIKE-спецсимволы, чтобы они были литералами.
   const norm = normalizeRef(ref);
+  const base = path.basename(norm).replace(/[\\%_]/g, "\\$&");
+  const rows =
+    base.length > 0
+      ? (db.execSqlAll(
+          "SELECT id FROM nodes WHERE removed_at IS NULL AND file_refs IS NOT NULL AND file_refs LIKE ? ESCAPE '\\' ORDER BY LENGTH(id), id",
+          `%"${base}"%`
+        ) as Array<{ id: string }>)
+      : (db.execSqlAll(
+          "SELECT id FROM nodes WHERE removed_at IS NULL AND file_refs IS NOT NULL ORDER BY LENGTH(id), id"
+        ) as Array<{ id: string }>);
   for (const { id } of rows) {
     const node = db.getNode(id);
     if (!node || !node.file_refs) continue;

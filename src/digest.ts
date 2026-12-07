@@ -105,9 +105,12 @@ export async function buildDigest(
   // keep the vector of the previous wording. undefined leaves the column
   // untouched (embed: false), null clears it (model disabled → reembed).
   let embedding: Buffer | null | undefined;
-  if (!created && opts.embed !== false) {
+  // W1.2: новые дайджесты тоже получают эмбеддинг (ранее только обновление).
+  if (opts.embed !== false) {
     embedding = await embedForStorage(db, embeddingText(name, "digest", summary));
   }
+  // Поколение снимается после всех await — публикация идёт внутри транзакции.
+  const generationAtEmbed = embedding ? db.getVectorGeneration() : null;
 
   db.runInTransaction(() => {
     const currentModule = db.getNode(moduleId);
@@ -137,8 +140,24 @@ export async function buildDigest(
         ...(embedding !== undefined ? { embedding } : {}),
       });
     }
-    // F-06.3: keep the native vector copy in sync with the text.
-    if (embedding) db.upsertVector(targetId, embedding);
+    // W1.2/F-06.3: вектор публикуем через publishNodeEmbedding (единый писатель
+    // в nodes_vec с поколением). Дайджест — активный непросроченный feature-узел,
+    // поэтому годность обычно true; при отсутствии активного поколения блоб
+    // остаётся инертной историей до reembed, а негодный статус гасится.
+    const digestNode = db.getNode(targetId);
+    const vectorOk = digestNode ? db.isVectorEligibleNode(digestNode) : false;
+    if (vectorOk && embedding && generationAtEmbed) {
+      const active = db.getVectorGeneration();
+      if (!active || active.generation !== generationAtEmbed.generation || active.model !== generationAtEmbed.model || active.profile !== generationAtEmbed.profile) {
+        throw new Error("version_conflict: vector generation changed during digest build; nothing written.");
+      }
+      if (!digestNode) throw new Error("version_conflict: digest node disappeared.");
+      if (!db.publishNodeEmbedding({ ...active, id: targetId, name, kind: "digest", summary }, embedding)) {
+        throw new Error("version_conflict: digest vector input changed.");
+      }
+    } else if (!vectorOk && digestNode && (digestNode.embedding !== null || digestNode.embedding_generation !== null)) {
+      db.clearNodeVector(targetId);
+    }
 
     // K-08: record what this digest was built from — the exact set of
     // sources and their meaning-versions, one atomic write with the node.

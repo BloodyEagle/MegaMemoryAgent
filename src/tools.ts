@@ -1,4 +1,4 @@
-import { KnowledgeDB, isNodeExpired } from "./db.js";
+import { KnowledgeDB, isNodeExpired, type VectorGeneration } from "./db.js";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -2043,6 +2043,7 @@ export async function createConcept(
     id: string;
     name: string;
     embedding: Buffer | null;
+    generationAtEmbed: VectorGeneration | null;
   }> = [];
   const supports: PlannedSupport[] = [];
   const usedEvidenceIds = new Set<string>();
@@ -2082,7 +2083,7 @@ export async function createConcept(
     const factId = makeId(ref);
     const finalFactId = db.nodeExists(factId) ? disambiguateId(factId, ref) : factId;
     if (!usedEvidenceIds.has(finalFactId)) {
-      factNodesToCreate.push({ id: finalFactId, name: ref, embedding: null });
+      factNodesToCreate.push({ id: finalFactId, name: ref, embedding: null, generationAtEmbed: null });
       supports.push({ toId: finalFactId, why, fromAutoGround: false });
       usedEvidenceIds.add(finalFactId);
     }
@@ -2118,7 +2119,7 @@ export async function createConcept(
         ? disambiguateId(baseFactId, ref)
         : baseFactId;
       if (!usedEvidenceIds.has(factId)) {
-        factNodesToCreate.push({ id: factId, name: ref, embedding: null });
+        factNodesToCreate.push({ id: factId, name: ref, embedding: null, generationAtEmbed: null });
         supports.push({ toId: factId, why: input.why, fromAutoGround: true });
         usedEvidenceIds.add(factId);
       }
@@ -2162,6 +2163,9 @@ export async function createConcept(
       db,
       embeddingText(fact.name, "feature", `File-fact node for "${fact.name}".`)
     );
+    // W1.2: снапшот поколения для каждого якоря — публикация идёт через
+    // publishNodeEmbedding, тот же CAS, что у основного узла.
+    fact.generationAtEmbed = fact.embedding ? db.getVectorGeneration() : null;
   }
 
   // Generate embedding (null when the vector path is disabled pending reembed)
@@ -2229,7 +2233,16 @@ export async function createConcept(
         // never a stub.
         created_via: "file_ref",
       });
-      if (fact.embedding) db.upsertVector(fact.id, fact.embedding);
+      // W1.2: публикуем эмбеддинг якоря через publishNodeEmbedding (CAS по
+      // активному поколению), а не напрямую в nodes_vec. При отсутствии
+      // активного поколения блоб остаётся инертной историей, теневой копии
+      // нет — ранее upsertVector рассинхронизировал nodes_vec и колонки.
+      if (fact.embedding && fact.generationAtEmbed) {
+        const active = db.getVectorGeneration();
+        if (active && active.generation === fact.generationAtEmbed.generation && active.model === fact.generationAtEmbed.model && active.profile === fact.generationAtEmbed.profile) {
+          db.publishNodeEmbedding({ ...active, id: fact.id, name: fact.name, kind: "feature", summary: `File-fact node for "${fact.name}" — created as a provenance support.` }, fact.embedding);
+        }
+      }
     }
 
     db.insertNodeAndEdges(
@@ -2323,7 +2336,13 @@ export async function createConcept(
       }
       supersededIds = superseded;
     }
-    if (embedding && generationAtEmbed) {
+    // W1.1: вектор публикуется только для узла, годного по предикату
+    // isVectorEligibleNode. Переход в refuted/abandoned или прошлый
+    // valid_until — не повод для version_conflict: узел остаётся, но его
+    // вектор гасится (nil embedding + удаление теневой копии).
+    const created = db.getNode(id);
+    const vectorOk = created ? db.isVectorEligibleNode(created) : false;
+    if (vectorOk && embedding && generationAtEmbed) {
       // CAS applies only when an active generation exists: a blob stored
       // without one is inert history, never a current vector hit (P-10).
       const active = db.getVectorGeneration();
@@ -2331,6 +2350,8 @@ export async function createConcept(
         throw new Error("version_conflict: vector generation changed during create; nothing was written.");
       }
       if (!db.publishNodeEmbedding({ ...active, id, name: input.name, kind: input.kind, summary: input.summary }, embedding)) throw new Error("version_conflict: created vector input changed.");
+    } else if (!vectorOk && created && (created.embedding !== null || created.embedding_generation !== null)) {
+      db.clearNodeVector(id);
     }
   });
 
@@ -2552,16 +2573,27 @@ export async function updateConcept(
       epistemicNote = ` Epistemic status: ${epistemicWrite.to}.`;
     }
 
-    if (embedding && generationAtEmbed) {
+    // W1.1: итоговое состояние узла решает, публиковать вектор или гасить.
+    // Переход в refuted/abandoned или прошлый valid_until — не version_conflict,
+    // а законное изменение статуса: вектор снимается, узел остаётся.
+    const finalNode = db.getNode(input.id);
+    const vectorOk = finalNode ? db.isVectorEligibleNode(finalNode) : false;
+    if (vectorOk && embedding && generationAtEmbed) {
       // Same generation CAS as create: only an existing active generation is
       // guarded; a generationless blob stays inert history (P-10).
       const active = db.getVectorGeneration();
       if (!active || active.generation !== generationAtEmbed.generation || active.model !== generationAtEmbed.model || active.profile !== generationAtEmbed.profile) throw new Error("version_conflict: vector generation changed during update.");
-      const updatedNode = db.getNode(input.id)!;
-      if (!db.publishNodeEmbedding({ ...active, id: input.id, name: updatedNode.name, kind: updatedNode.kind, summary: updatedNode.summary }, embedding)) throw new Error("version_conflict: vector input changed during update.");
-    } else if (input.changes.summary !== undefined || input.changes.name !== undefined || input.changes.kind !== undefined) {
-      // No active generation: store the blob on the node (inert until
-      // reembed) and drop any stale native copy.
+      if (!finalNode) throw new Error("version_conflict: concept disappeared during update.");
+      if (!db.publishNodeEmbedding({ ...active, id: input.id, name: finalNode.name, kind: finalNode.kind, summary: finalNode.summary }, embedding)) throw new Error("version_conflict: vector input changed during update.");
+    } else if (!vectorOk) {
+      // Негодное состояние: гасим и колонки, и теневую копию (иначе старая
+      // векторная проекция остаётся без удаления при переходе в refuted).
+      if (finalNode && (finalNode.embedding !== null || finalNode.embedding_generation !== null)) {
+        db.clearNodeVector(input.id);
+      }
+    } else if (embedding === undefined && (input.changes.summary !== undefined || input.changes.name !== undefined || input.changes.kind !== undefined)) {
+      // Годное состояние, но без активного поколения: блоб остаётся инертной
+      // историей до reembed, теневую копию снимаем.
       db.execSqlRun("UPDATE nodes SET embedding=NULL,embedding_generation=NULL WHERE id=?", input.id);
       db.deleteVector(input.id);
     }
@@ -2636,54 +2668,68 @@ export function removeConcept(
   db: KnowledgeDB,
   input: RemoveConceptInput
 ): { message: string } {
-  const existing = db.getNodeIncludingRemoved(input.id);
-  if (!existing) {
+  if (!db.getNodeIncludingRemoved(input.id)) {
     throw new Error(`Concept "${input.id}" not found.`);
   }
-  if (existing.removed_at) {
-    throw new Error(`Concept "${input.id}" was already removed.`);
-  }
 
-  // Plan 3 §4.3: incoming informed_by edges and chain participation are
-  // counted in ONE pass, and the refusal is ONE message listing both kinds
-  // of dependencies. Refuse-and-redirect: the text tells the agent exactly
-  // what to do next instead of a bare "cannot delete".
-  const supporters = db
-    .getIncomingEdges(input.id)
-    .filter((e) => e.relation === "informed_by")
-    .map((e) => e.from_id);
-  const affectedTrails = db.getTrailsForNode(input.id);
+  // W2.3: проверка существования, чтение supporters/trails, softDeleteNode,
+  // setNodeStatus и setTrailStale — в ОДНОМ BEGIN IMMEDIATE. Сбой на любом
+  // шаге (например setTrailStale) откатывает удаление, а инвариант supporters
+  // проверяется под тем же (write) локом, что и запись.
+  const removed = db.runInTransaction(() => {
+    const existing = db.getNodeIncludingRemoved(input.id);
+    if (!existing) {
+      throw new Error(`Concept "${input.id}" not found.`);
+    }
+    if (existing.removed_at) {
+      throw new Error(`Concept "${input.id}" was already removed.`);
+    }
 
-  if (supporters.length > 0 && !input.force) {
-    const ids = supporters.map((s) => `"${s}"`).join(", ");
-    throw new Error(
-      `Удаление отклонено: на узле "${input.id}" держатся ${supporters.length} активных решений: ${ids}.\n` +
-        `Физическое удаление сломает их провенанс. Выбери шаг и повтори:\n` +
-        `  1. Замена: создай узел-преемник (create_concept), переведи решения\n` +
-        `     на него (link informed_by с рационалом «замена ${input.id}»), затем\n` +
-        `     повтори remove "${input.id}" — отказов больше не будет.\n` +
-        `  2. Опровержение: если узел неверен — update ${input.id} → статус refuted\n` +
-        `     с причиной и артефактом. Узел останется в истории, из активного\n` +
-        `     замыкания выпадет, удалять не нужно.\n` +
-        `  3. remove "${input.id}" force=true — удаляет узел и ставит надгробия на все\n` +
-        `     ${supporters.length} рёбер. Решения ${ids} останутся без опоры и будут помечены\n` +
-        `     ungrounded в отчётах. Не используй, если данные ещё нужны.`
-    );
-  }
+    // Plan 3 §4.3: incoming informed_by edges and chain participation are
+    // counted in ONE pass, and the refusal is ONE message listing both kinds
+    // of dependencies. Refuse-and-redirect: the text tells the agent exactly
+    // what to do next instead of a bare "cannot delete".
+    const supporters = db
+      .getIncomingEdges(input.id)
+      .filter((e) => e.relation === "informed_by")
+      .map((e) => e.from_id);
+    const affectedTrails = db.getTrailsForNode(input.id);
 
-  const removed = db.softDeleteNode(input.id, input.reason);
-  if (!removed) {
-    throw new Error(`Failed to remove concept "${input.id}".`);
-  }
+    if (supporters.length > 0 && !input.force) {
+      const ids = supporters.map((s) => `"${s}"`).join(", ");
+      throw new Error(
+        `Удаление отклонено: на узле "${input.id}" держатся ${supporters.length} активных решений: ${ids}.\n` +
+          `Физическое удаление сломает их провенанс. Выбери шаг и повтори:\n` +
+          `  1. Замена: создай узел-преемник (create_concept), переведи решения\n` +
+          `     на него (link informed_by с рационалом «замена ${input.id}»), затем\n` +
+          `     повтори remove "${input.id}" — отказов больше не будет.\n` +
+          `  2. Опровержение: если узел неверен — update ${input.id} → статус refuted\n` +
+          `     с причиной и артефактом. Узел останется в истории, из активного\n` +
+          `     замыкания выпадет, удалять не нужно.\n` +
+          `  3. remove "${input.id}" force=true — удаляет узел и ставит надгробия на все\n` +
+          `     ${supporters.length} рёбер. Решения ${ids} останутся без опоры и будут помечены\n` +
+          `     ungrounded в отчётах. Не используй, если данные ещё нужны.`
+      );
+    }
 
-  // T4: soft-delete also deprecates the lifecycle status (U5: with reason).
-  db.setNodeStatus(input.id, "deprecated", undefined, input.reason);
+    const removedNow = db.softDeleteNode(input.id, input.reason);
+    if (!removedNow) {
+      throw new Error(`Failed to remove concept "${input.id}".`);
+    }
 
-  // Plan 2 (audit B5): removing a chain member must never be silent — the
-  // affected chains are marked stale and the answer says exactly why.
-  for (const t of affectedTrails) {
-    db.setTrailStale(t.id, true);
-  }
+    // T4: soft-delete also deprecates the lifecycle status (U5: with reason).
+    db.setNodeStatus(input.id, "deprecated", undefined, input.reason);
+
+    // Plan 2 (audit B5): removing a chain member must never be silent — the
+    // affected chains are marked stale and the answer says exactly why.
+    for (const t of affectedTrails) {
+      db.setTrailStale(t.id, true);
+    }
+    return { supporters, affectedTrails };
+  });
+
+  const supporters = removed.supporters;
+  const affectedTrails = removed.affectedTrails;
   const trailNote =
     affectedTrails.length > 0
       ? ` Chains marked stale because "${input.id}" was removed: ${affectedTrails.map((t) => t.id).join(", ")}.`
@@ -3025,6 +3071,9 @@ export async function resolveConflict(
 
   const text = embeddingText(base.name, base.kind, input.resolved.summary);
   const newEmbedding = await embedForStorage(db, text);
+  // W1.2: поколение снимается ПОСЛЕ всех await, публикация — внутри транзакции
+  // через publishNodeEmbedding (тот же CAS, что у create/update).
+  const generationAtEmbed = newEmbedding ? db.getVectorGeneration() : null;
 
   const changes: { summary?: string; why?: string; file_refs?: string[] } = {
     summary: input.resolved.summary,
@@ -3048,12 +3097,6 @@ export async function resolveConflict(
       throw new Error(`Failed to apply resolved content to ${originalId}`);
     }
 
-    db.updateNode(originalId, { embedding: newEmbedding });
-    if (newEmbedding) {
-      // В17: keep the native vector copy in sync.
-      db.upsertVector(originalId, newEmbedding);
-    }
-
     // Б10: lifecycle merge rule — superseded/deprecated beats active,
     // skipped on legacy dbs without the status column.
     // valid_until is the later of the versions in the group.
@@ -3068,6 +3111,29 @@ export async function resolveConflict(
           )
       );
       db.setNodeStatus(originalId, lifecycle.status, lifecycle.valid_until ?? undefined);
+    }
+
+    // W1.2: вектор публикуем через publishNodeEmbedding по ИТОГОВОМУ состоянию
+    // (после применения resolved и lifecycle-правила). Негодный узел
+    // (superseded/deprecated/просроченный) — гасим колонки и теневую копию,
+    // а не оставляем в nodes_vec без поколения.
+    const resolvedNode = db.getNode(originalId);
+    const vectorOk = resolvedNode ? db.isVectorEligibleNode(resolvedNode) : false;
+    if (vectorOk && newEmbedding && generationAtEmbed) {
+      const active = db.getVectorGeneration();
+      if (!active || active.generation !== generationAtEmbed.generation || active.model !== generationAtEmbed.model || active.profile !== generationAtEmbed.profile) {
+        throw new Error("version_conflict: vector generation changed during resolve; nothing was written.");
+      }
+      if (!resolvedNode) throw new Error("version_conflict: resolved node disappeared.");
+      if (!db.publishNodeEmbedding({ ...active, id: originalId, name: resolvedNode.name, kind: resolvedNode.kind, summary: resolvedNode.summary }, newEmbedding)) {
+        throw new Error("version_conflict: resolved vector input changed.");
+      }
+    } else if (!vectorOk) {
+      if (resolvedNode && (resolvedNode.embedding !== null || resolvedNode.embedding_generation !== null)) {
+        db.clearNodeVector(originalId);
+      }
+    } else {
+      db.updateNode(originalId, { embedding: newEmbedding });
     }
 
     // S-06: проигравший вариант не стирается вместе со своими рёбрами.

@@ -65,7 +65,9 @@ function nodeFileName(id: string): string {
 }
 
 function frontmatterValue(value: string): string {
-  return `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+  // W2.4: JSON.stringify корректно экранирует \n, \r, \t, \\ и " — многострочный
+  // why не превращает двойные кавычки YAML в невалидные.
+  return JSON.stringify(value);
 }
 
 export interface MarkdownEdge {
@@ -137,7 +139,7 @@ export function renderNodeMarkdown(
     fm.push(`## Children`, "");
     for (const child of children) {
       const ref = nodeFileName(child.id).replace(/\.md$/, "");
-      fm.push(`- [[${ref}|${child.name}]] — ${child.summary.replace(/\s+/g, " ").slice(0, 160)}`);
+      fm.push(`- [[${ref}|${child.name}]] — ${clipText(child.summary.replace(/\s+/g, " "), 160, { wordBoundary: false })}`);
     }
     fm.push("");
   }
@@ -150,7 +152,8 @@ export function renderAllMarkdown(db: KnowledgeDB): Map<string, string> {
   const files = new Map<string, string>();
   const rows = [...db.getAllNodesRaw()]
     .filter((node) => node.removed_at === null)
-    .sort((a, b) => (a.id < b.id ? -1 : 1));
+    // W2.4: стабильный порядок при совпадении id (иначе undefined ломает sort).
+    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const filenames = new Map<string, string>();
   const entries = new Map<string, { directory: boolean; source: string; id: string }>();
   // Preflight every file and directory prefix before rendering or writing.
