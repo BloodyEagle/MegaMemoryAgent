@@ -2907,21 +2907,49 @@ export class KnowledgeDB {
   }
 
   getNodesNeedingReembed(snapshot: VectorGeneration, limit: number): Array<Pick<NodeRow, "id" | "name" | "kind" | "summary">> {
-    // W3.1: кандидатов выбираем в SQL (тот же предикат, что getReembedEligibleCount),
-    // не загружая BLOB уже обработанных узлов и не строя O(N²) пересечение в JS.
-    // nodes.embedding — источник вектора; узел без пары в nodes_vec подлежит
-    // reembed после переоткрытия базы (иначе процесс завис бы навсегда).
-    void snapshot;
-    return this.db.prepare(
-      `SELECT id, name, kind, summary, status, valid_until, removed_at, epistemic_status, status_scope
+    // W3.1: кандидатов отбираем в SQL (дешёвый предфильтр без BLOB), а валидность
+    // эмбеддинга проверяем в JS — тот же гейт, что у getAllActiveNodesWithEmbeddings.
+    // nodes.embedding — источник вектора: NaN/нулевая норма/чужая размерность
+    // подлежат reembed (иначе finishVectorGeneration не завершится). OLD-поколение
+    // тоже подлежит reembed, поэтому в SQL НЕ отсеиваем по generation.
+    const active = this.getVectorGeneration();
+    const rows = this.db.prepare(
+      `SELECT id, name, kind, summary, embedding, embedding_generation
        FROM nodes
        WHERE removed_at IS NULL AND status='active'
          AND COALESCE(epistemic_status,'') NOT IN ('refuted','abandoned')
          AND (valid_until IS NULL OR julianday(valid_until)>=julianday('now'))
-         AND (embedding IS NULL OR embedding_generation IS NULL OR embedding_generation != ?)
-       ORDER BY rowid
-       LIMIT ?`
-    ).all(this.getVectorGeneration()?.generation ?? -1, limit) as NodeRow[];
+       ORDER BY rowid`
+    ).all() as Array<{ id: string; name: string; kind: string; summary: string; embedding: Buffer | ArrayBuffer | null; embedding_generation: number | null }>;
+    void snapshot;
+    const dim = active?.dim ?? 0;
+    const generation = active?.generation ?? null;
+    const out: Array<Pick<NodeRow, "id" | "name" | "kind" | "summary">> = [];
+    for (const row of rows) {
+      if (out.length >= limit) break;
+      // Уже валидный вектор текущего поколения — не кандидат. Всё остальное
+      // (NULL/битый/невалидный/чужое поколение) — подлежит reembed.
+      const current = generation !== null && row.embedding_generation === generation;
+      if (current && this.isValidNodeEmbedding(row.embedding, dim)) continue;
+      out.push({ id: row.id, name: row.name, kind: row.kind, summary: row.summary });
+    }
+    return out;
+  }
+
+  /** Валиден ли эмбеддинг узла: размерность, конечность, ненулевая норма. */
+  private isValidNodeEmbedding(embedding: Buffer | ArrayBuffer | null, dim: number): boolean {
+    if (!embedding) return false;
+    const buffer = Buffer.isBuffer(embedding) ? embedding : Buffer.from(embedding as ArrayBuffer);
+    if (buffer.length === 0 || buffer.length % 4 !== 0) return false;
+    const count = buffer.length / 4;
+    if (dim > 0 && count !== dim) return false;
+    let norm = 0;
+    for (let i = 0; i < count; i++) {
+      const value = buffer.readFloatLE(i * 4);
+      if (!Number.isFinite(value)) return false;
+      norm += value * value;
+    }
+    return norm > 0 && Number.isFinite(norm);
   }
 
   /**
@@ -4266,17 +4294,15 @@ export class KnowledgeDB {
     if (!this.vectorSupportOk() || !this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='nodes_vec'").get()) return null;
     const nativeType = (this.db.pragma("table_info(nodes_vec)") as Array<{ name: string; type: string }>).find(column => column.name === 'embedding')?.type;
     if (Number(/F32_BLOB\((\d+)\)/i.exec(nativeType ?? '')?.[1]) !== active.dim) return null;
-    // W3.1: активные/неудалённые/непросроченные строки фильтруем в SQL-JOIN,
-    // а не через getAllActiveNodesWithEmbeddings + `v.id IN (?,…)` — на >1100
-    // узлах это превышало лимит 999 SQL-переменных. Число ожидаемых строк
-    // сверяем дешёвым COUNT(*).
-    const expected = (this.db.prepare(
-      `SELECT COUNT(*) AS n FROM nodes n
-       WHERE n.removed_at IS NULL AND n.status='active' AND n.embedding IS NOT NULL AND n.embedding_generation=?
-         AND COALESCE(n.epistemic_status,'') NOT IN ('refuted','abandoned')
-         AND (n.valid_until IS NULL OR julianday(n.valid_until)>=julianday('now'))`
-    ).get(active.generation) as { n: number }).n;
-    if (expected === 0) return [];
+    // W3.1: РАНЖИРУЕМ в SQL-JOIN (без `v.id IN (?,…)` — на >1100 узлах это
+    // превышало лимит 999 SQL-переменных), но ГЕЙТ ВАЛИДНОСТИ берём из
+    // getAllActiveNodesWithEmbeddings: только эти узлы (живые/активные/
+    // непросроченные/не-refuted+abandoned с валидным эмбеддингом) законно
+    // становятся векторными попаданиями. Иначе NaN/zero/nеверная размерность
+    // просачивались бы в top-k.
+    const candidates = this.getAllActiveNodesWithEmbeddings(active);
+    if (candidates.length === 0) return [];
+    const allowed = new Set(candidates.map(node => node.id));
     let rows: Array<{ id: string; generation: number | null; d: number }>;
     try {
       rows = this.db.prepare(
@@ -4288,12 +4314,17 @@ export class KnowledgeDB {
          ORDER BY d,v.id`
       ).all(queryJson, active.generation, active.generation) as typeof rows;
     } catch { return null; }
-    const current = rows.filter(row => row.generation === active.generation && Number.isFinite(row.d));
-    // Теневой таблица обязана быть заполнена для КАЖДОГО векторного узла —
-    // иначе часть совпадений молча теряется (JS-фолбэк не спасёт: он получил бы
-    // неполный top-k).
-    if (current.length !== expected) return null;
-    return current.slice(0, limit).map(row => ({ id: row.id, similarity: 1 - row.d }));
+    const byId = new Map(rows.map(row => [row.id, row]));
+    const ranked: Array<{ id: string; similarity: number }> = [];
+    let complete = true;
+    for (const id of allowed) {
+      const row = byId.get(id);
+      if (!row || row.generation !== active.generation || !Number.isFinite(row.d)) { complete = false; break; }
+      ranked.push({ id, similarity: 1 - row.d });
+    }
+    if (!complete) return null; // теневая таблица неполна — JS-фолбэк
+    ranked.sort((a, b) => b.similarity - a.similarity || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    return ranked.slice(0, limit);
   }
 
 

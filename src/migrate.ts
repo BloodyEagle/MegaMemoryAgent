@@ -191,7 +191,9 @@ export function snapshotDb(sourcePath: string, destinationPath: string): void {
     fileMustExist: true,
   });
   try {
-    source.pragma("query_only = ON");
+    // Не выставляем query_only: VACUUM INTO — операция записи (в файл-назначение),
+    // и на readonly-соединении она падает с SQLITE_READONLY. Соединение уже
+    // readonly по конструктору — этого достаточно, чтобы исходник не менялся.
     source.pragma("busy_timeout = 5000");
     // exec, not prepare().run(): a retained Statement object keeps the
     // Windows file handle alive until GC, which a short-lived CLI never

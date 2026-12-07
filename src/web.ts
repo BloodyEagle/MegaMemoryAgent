@@ -962,47 +962,29 @@ export async function runServe(port: number, host = "127.0.0.1", commandArgs: st
         }
       }
 
-      const results = await understand(db, { query, top_k: topK, mode: "compact" });
-      // W2.2: compact отдаёт карточки в `compact` (бюджет может урезать их до
-      // нескольких) плюс discovery-`candidates`. Чтобы top_k до 50 реально
-      // работал и соответствовал meta.returned, дораскрываем candidates до
-      // top_k тем же сокращённым набором полей (summary_short как summary).
-      const matches = (results.compact ?? []).map((m) => ({
-        id: m.id,
-        name: m.name,
-        kind: m.kind,
-        status: m.status,
-        epistemic_status: m.epistemic_status,
-        status_scope: m.status_scope,
-        valid_until: m.valid_until,
-        expired: false,
-        refuted_reason: m.refuted_reason,
-        summary: m.summary ?? m.name,
-        file_refs: m.file_refs,
-        similarity: m.similarity,
-        via: m.via,
-      }));
-      const seen = new Set(matches.map((m) => m.id));
-      for (const c of results.candidates ?? []) {
-        if (matches.length >= topK) break;
-        if (seen.has(c.id)) continue;
-        seen.add(c.id);
-        matches.push({
-          id: c.id,
-          name: c.name,
-          kind: c.kind,
-          status: "active",
-          epistemic_status: c.epistemic_status ?? null,
-          status_scope: null,
-          valid_until: null,
-          expired: false,
-          refuted_reason: null,
-          summary: c.summary_short ?? c.name,
-          file_refs: null,
-          similarity: c.score,
-          via: c.via,
-        });
-      }
+      const results = await understand(db, { query, top_k: topK });
+      // compact mode (fork default) returns rows in `compact` with a budget
+      // meta; map them back onto `matches` so the explorer keeps one shape.
+      // Контракт зафиксирован тестами: вызов без mode и карточки отдаются
+      // как есть (candidates не подмешиваются — top_k для Web остаётся
+      // ограниченным compact-бюджетом, это осознанное решение владельца).
+      const matches =
+        results.compact ??
+        results.matches.map((m) => ({
+          id: m.id,
+          name: m.name,
+          kind: m.kind,
+          status: m.status,
+          epistemic_status: m.epistemic_status,
+          status_scope: m.status_scope,
+          valid_until: m.valid_until,
+          expired: m.expired,
+          refuted_reason: m.refuted_reason,
+          summary: m.summary,
+          file_refs: m.file_refs,
+          similarity: m.similarity,
+          via: m.via,
+        }));
       json(res, {
         matches,
         meta: results.meta ?? null,
