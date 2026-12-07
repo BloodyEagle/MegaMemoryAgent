@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.14.3 (2026-12-07)
+
+### Fixed
+
+- `create_concept` no longer emits nested `$ref` in its JSON Schema. The
+  `evidence` item schemas are now built by factories, so `zod-to-json-schema`
+  stops deduplicating the shared `why`/`expect` subschemas into
+  `#/properties/...` references. Gemini (`@ai-sdk/google`) accepts the tool
+  schema again, so ZCode with AgentRouter (`google-generative-ai`) and
+  `gemini-4-neon` works without a proxy or an SDK patch.
+
 ## 2.14.2 (2026-11-27)
 
 ### Behaviour changes
