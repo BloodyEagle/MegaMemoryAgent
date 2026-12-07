@@ -434,26 +434,31 @@ async function startMcpServer() {
   const RelationEnum = z.enum([
     "connects_to", "depends_on", "implements", "calls", "configured_by", "supersedes", "contradicts", "informed_by",
   ]);
-  const EvidenceExpectSchema = z.object({
+  // Схемы инлайним фабриками, а не переиспользуем один и тот же объект:
+  // zod-to-json-schema с $refStrategy "root" превращает повторную ссылку в
+  // вложенный $ref ("#/properties/.../anyOf/0/properties/..."), который не
+  // принимают универсальные конвертеры — Gemini через @ai-sdk/google понимает
+  // только прямых детей корневых $defs/definitions.
+  const evidenceExpect = () => z.object({
     claim_digest: z.string().optional(),
     status_digest: z.string().optional(),
     artifacts_digest: z.string().nullable().optional(),
   });
-  const EvidenceWhySchema = z.string().trim().min(1).describe(
+  const evidenceWhy = () => z.string().trim().min(1).describe(
     "Рационал: что именно в этой опоре поддерживает вывод — непустая строка обязательна"
   );
   const EvidenceItemSchema = z.union([
     z.object({
       ref: z.string().describe("Файл (+ строка), на котором держится вывод; узел-факт создастся, если файл ещё никто не цитирует"),
       node: z.never().optional(),
-      why: EvidenceWhySchema,
-      expect: EvidenceExpectSchema.optional().describe("Прочитанные claim/status/artifacts digest переиспользуемой опоры; без них связь создаётся без подтверждения"),
+      why: evidenceWhy(),
+      expect: evidenceExpect().optional().describe("Прочитанные claim/status/artifacts digest переиспользуемой опоры; без них связь создаётся без подтверждения"),
     }),
     z.object({
       ref: z.never().optional(),
       node: z.string().describe("Существующий узел-опора"),
-      why: EvidenceWhySchema,
-      expect: EvidenceExpectSchema.optional().describe("Прочитанные claim/status/artifacts digest переиспользуемой опоры; без них связь создаётся без подтверждения"),
+      why: evidenceWhy(),
+      expect: evidenceExpect().optional().describe("Прочитанные claim/status/artifacts digest переиспользуемой опоры; без них связь создаётся без подтверждения"),
     }),
   ]);
 

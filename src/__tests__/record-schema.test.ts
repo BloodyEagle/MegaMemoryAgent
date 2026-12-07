@@ -18,8 +18,8 @@ function publicCreateSchema() {
     if (ts.isVariableDeclaration(node)) {
       const name = node.name.getText(ast);
       if (name === "NodeKindEnum") kindExpression = node.initializer!.getText(ast);
-      if (name === "EvidenceExpectSchema") expectExpression = node.initializer!.getText(ast);
-      if (name === "EvidenceWhySchema") whyExpression = node.initializer!.getText(ast);
+      if (name === "evidenceExpect") expectExpression = node.initializer!.getText(ast);
+      if (name === "evidenceWhy") whyExpression = node.initializer!.getText(ast);
       if (name === "EvidenceItemSchema") itemExpression = node.initializer!.getText(ast);
     }
     if (ts.isCallExpression(node) && node.expression.getText(ast) === "tool" && ts.isStringLiteral(node.arguments[0]) && node.arguments[0].text === "create_concept") createExpression = node.arguments[2].getText(ast);
@@ -27,9 +27,9 @@ function publicCreateSchema() {
   }
   visit(ast);
   const NodeKindEnum = vm.runInNewContext(kindExpression, { z, ...types });
-  const EvidenceExpectSchema = vm.runInNewContext(expectExpression, { z });
-  const EvidenceWhySchema = vm.runInNewContext(whyExpression, { z });
-  const EvidenceItemSchema = vm.runInNewContext(itemExpression, { z, EvidenceExpectSchema, EvidenceWhySchema });
+  const evidenceExpect = vm.runInNewContext(expectExpression, { z });
+  const evidenceWhy = vm.runInNewContext(whyExpression, { z });
+  const EvidenceItemSchema = vm.runInNewContext(itemExpression, { z, evidenceExpect, evidenceWhy });
   return z.object(vm.runInNewContext(`(${createExpression})`, { z, NodeKindEnum, RelationEnum: z.enum(["connects_to", "informed_by"]), EvidenceItemSchema }));
 }
 
