@@ -324,17 +324,10 @@ export { estimateTokens } from "./tokens.js";
  * profile and batch budgets are measured over the same serialized wire shape
  * the handler really sends (§4.3).
  */
-export function measureMcpPayload(payload: unknown): number {
-  const value = payload as { meta?: { tokens_estimated: number } };
-  let tokens = 0;
-  for (;;) {
-    const measured = estimateTokens(JSON.stringify({
-      content: [{ type: "text", text: JSON.stringify(value.meta ? { ...value, meta: { ...value.meta, tokens_estimated: tokens } } : value, null, 2) }],
-    }));
-    if (measured === tokens) return tokens;
-    tokens = measured;
-  }
-}
+// W4.3: measureMcpPayload вынесен в src/measure-payload.ts; re-export сохраняет
+// импортёров (concept-profile.ts, index.ts, тесты). import даёт локальное имя.
+import { measureMcpPayload } from "./measure-payload.js";
+export { measureMcpPayload } from "./measure-payload.js";
 
 /**
  * Truncate to maxChars at a word boundary with an ellipsis. Operates on
