@@ -13,6 +13,7 @@ import {
   vectorChannelState,
 } from "./embeddings.js";
 import { basicSearch, ftsSearch, hybridSearch, type SearchVia } from "./search.js";
+import { parseJsonArrayOfStrings } from "./json-refs.js";
 import { normalizeName, normalizeNameForDedupe } from "./norm.js";
 import type {
   UnderstandInput,
@@ -2083,9 +2084,15 @@ export async function createConcept(
 
   // Embeddings for the file-fact nodes (computed before the transaction).
   for (const fact of factNodesToCreate) {
+    // R1-5: текст эмбеддинга якоря = строка саммари узла — иначе вектор
+    // считался по другой формулировке и reembed менял его после публикации.
     fact.embedding = await embedForStorage(
       db,
-      embeddingText(fact.name, "feature", `File-fact node for "${fact.name}".`)
+      embeddingText(
+        fact.name,
+        "feature",
+        `File-fact node for "${fact.name}" — created as a provenance support.`
+      )
     );
     // W1.2: снапшот поколения для каждого якоря — публикация идёт через
     // publishNodeEmbedding, тот же CAS, что у основного узла.
@@ -2516,8 +2523,10 @@ export async function updateConcept(
         db.clearNodeVector(input.id);
       }
     } else if (embedding === undefined && (input.changes.summary !== undefined || input.changes.name !== undefined || input.changes.kind !== undefined)) {
-      // Годное состояние, но без активного поколения: блоб остаётся инертной
-      // историей до reembed, теневую копию снимаем.
+      // Годное состояние без свежего вектора: колонки очищаются, теневая
+      // копия снимается — блоб без поколения всё равно инертен (P-10),
+      // reembed подберёт узел заново (R1-6: прежний комментарий утверждал,
+      // что блоб «остаётся», хотя SQL его стирал).
       db.execSqlRun("UPDATE nodes SET embedding=NULL,embedding_generation=NULL WHERE id=?", input.id);
       db.deleteVector(input.id);
     }
@@ -2924,7 +2933,7 @@ export function listConflicts(db: KnowledgeDB): ListConflictsOutput {
   for (const [mergeGroup, nodes] of groups) {
     const versions = nodes.map((n) => {
       const outgoingEdges = db.getOutgoingEdges(n.id);
-      const fileRefs = n.file_refs ? JSON.parse(n.file_refs) : null;
+      const fileRefs = parseJsonArrayOfStrings(n.file_refs);
 
       return {
         id: n.id,
@@ -3057,7 +3066,11 @@ export async function resolveConflict(
         db.clearNodeVector(originalId);
       }
     } else {
+      // Ветка «негодности нет, но свежего вектора тоже нет» (модель
+      // недоступна): колонки чистятся, теневая копия снимается — как в
+      // симметричной ветке update (RF-7).
       db.updateNode(originalId, { embedding: newEmbedding });
+      db.deleteVector(originalId);
     }
 
     // S-06: проигравший вариант не стирается вместе со своими рёбрами.

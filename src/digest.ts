@@ -141,9 +141,9 @@ export async function buildDigest(
       });
     }
     // W1.2/F-06.3: вектор публикуем через publishNodeEmbedding (единый писатель
-    // в nodes_vec с поколением). Дайджест — активный непросроченный feature-узел,
-    // поэтому годность обычно true; при отсутствии активного поколения блоб
-    // остаётся инертной историей до reembed, а негодный статус гасится.
+    // в nodes_vec с поколением) по итоговому состоянию узла (kind «digest»);
+    // негодный статус или обновлённый текст без свежего вектора — гасятся
+    // веткой ниже.
     const digestNode = db.getNode(targetId);
     const vectorOk = digestNode ? db.isVectorEligibleNode(digestNode) : false;
     if (vectorOk && embedding && generationAtEmbed) {
@@ -155,7 +155,11 @@ export async function buildDigest(
       if (!db.publishNodeEmbedding({ ...active, id: targetId, name, kind: "digest", summary }, embedding)) {
         throw new Error("version_conflict: digest vector input changed.");
       }
-    } else if (!vectorOk && digestNode && (digestNode.embedding !== null || digestNode.embedding_generation !== null)) {
+    } else if (digestNode && (digestNode.embedding !== null || digestNode.embedding_generation !== null)) {
+      // Единая ветка гашения: негодное состояние ИЛИ обновлённый текст без
+      // свежего вектора (embed: false в migrate при активном поколении).
+      // Без гашения устаревший вектор оставался бы с текущим поколением и
+      // обслуживался поиском, а reembed годный узел пропускает (RF-1/R1-4).
       db.clearNodeVector(targetId);
     }
 

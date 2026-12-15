@@ -1032,7 +1032,7 @@ export async function runServe(port: number, host = "127.0.0.1", commandArgs: st
       // W2.2: ASCII-имя — только безопасный base + ".md" (иначе кириллический
       // id давал filename="node.md" рядом с полным filename*). Полный unicode
       // slug уезжает в filename* как раньше.
-      const base = slug.replace(/[^a-zA-Z0-9._-]/g, "").replace(/^-+/, "");
+      const base = slug.replace(/[^a-zA-Z0-9._-]/g, "").replace(/^-+|-+$/g, "");
       const asciiName = base ? `${base}.md` : "node.md";
       const utf8Name = encodeURIComponent(slug + ".md");
       res.writeHead(200, {

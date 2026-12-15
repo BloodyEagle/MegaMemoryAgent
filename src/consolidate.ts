@@ -1149,6 +1149,10 @@ function applyConsolidationPlan(db: KnowledgeDB, plan: ConsolidationPlan): void 
     why: plan.finalWhy ?? undefined,
     file_refs: plan.fileRefs.length > 0 ? plan.fileRefs : undefined,
   });
+  // RF-2: объединённое summary — это новый текст; вектор предыдущей
+  // формулировки снимается, иначе reembed годный узел пропускает и поиск
+  // обслуживает устаревшую семантику.
+  if (plan.summaryCombines) db.clearNodeVector(plan.survivor);
 
   // F-03: дети, слоты, цепочки, артефакты, снимки и алиасы следуют за
   // выжившим — участники не теряются молча вместе с дублем.

@@ -1078,14 +1078,10 @@ export class KnowledgeDB {
         "UPDATE nodes SET created_via = 'file_ref' WHERE id = ?"
       );
       for (const row of rows) {
-        let refs: string[] | null = null;
-        try {
-          const parsed = row.file_refs ? JSON.parse(row.file_refs) : null;
-          if (Array.isArray(parsed)) refs = parsed.map(String);
-        } catch {
-          refs = null;
-        }
-        if (looksLikeFileRefAnchor(row.summary, row.name, refs)) flip.run(row.id);
+        // RF-8/R2-4: тот же строгий парсер, что в миграции v12 — битая строка
+        // классифицируется одинаково на обоих бэкфиллах.
+        const refs = parseJsonArrayOfStrings(row.file_refs);
+        if (refs && looksLikeFileRefAnchor(row.summary, row.name, refs)) flip.run(row.id);
       }
       this.setMetaValue("created_via_backfill_v2", "done");
       this.db.exec("COMMIT");
@@ -2906,12 +2902,14 @@ export class KnowledgeDB {
     return Number((this.db.prepare("SELECT COUNT(*) AS n FROM nodes WHERE removed_at IS NULL AND status='active' AND COALESCE(epistemic_status,'') NOT IN ('refuted','abandoned') AND (valid_until IS NULL OR julianday(valid_until)>=julianday('now'))").get() as { n: number }).n);
   }
 
-  getNodesNeedingReembed(snapshot: VectorGeneration, limit: number): Array<Pick<NodeRow, "id" | "name" | "kind" | "summary">> {
-    // W3.1: кандидатов отбираем в SQL (дешёвый предфильтр без BLOB), а валидность
+  getNodesNeedingReembed(_snapshot: VectorGeneration, limit: number): Array<Pick<NodeRow, "id" | "name" | "kind" | "summary">> {
+    // W3.1: кандидатов отбираем в SQL (дешёвый предфильтр), а валидность
     // эмбеддинга проверяем в JS — тот же гейт, что у getAllActiveNodesWithEmbeddings.
     // nodes.embedding — источник вектора: NaN/нулевая норма/чужая размерность
     // подлежат reembed (иначе finishVectorGeneration не завершится). OLD-поколение
     // тоже подлежит reembed, поэтому в SQL НЕ отсеиваем по generation.
+    // RV-01: SELECT читает BLOB всех годных строк, SQL LIMIT нет (лимит в JS),
+    // снапшот не используется — перепроектирование в follow-up.
     const active = this.getVectorGeneration();
     const rows = this.db.prepare(
       `SELECT id, name, kind, summary, embedding, embedding_generation
@@ -2921,7 +2919,6 @@ export class KnowledgeDB {
          AND (valid_until IS NULL OR julianday(valid_until)>=julianday('now'))
        ORDER BY rowid`
     ).all() as Array<{ id: string; name: string; kind: string; summary: string; embedding: Buffer | ArrayBuffer | null; embedding_generation: number | null }>;
-    void snapshot;
     const dim = active?.dim ?? 0;
     const generation = active?.generation ?? null;
     const out: Array<Pick<NodeRow, "id" | "name" | "kind" | "summary">> = [];
@@ -4234,12 +4231,12 @@ export class KnowledgeDB {
 
   /**
    * Upsert the native vector copy (buffer = float32 bytes). `generation` —
-   * поколение, которое пишется вместе с вектором; null сохраняет прежнее
-   * поведение (теневая копия без поколения, для тестов low-level записи).
-   * Единственный писатель nodes_vec в продукте: create/update/resolve/digest
-   * идут через publishNodeEmbedding, который вызывает этот метод.
+   * поколение, которое пишется вместе с вектором; null — явная запись без
+   * поколения (low-level тесты). Продуктовый писатель один —
+   * publishNodeEmbedding. Параметр ОБЯЗАТЕЛЕН (R1-8): дефолт null оставлял
+   * лёгкий путь записи nodes_vec мимо generation CAS.
    */
-  upsertVector(id: string, buffer: Buffer, generation: number | null = null): void {
+  upsertVector(id: string, buffer: Buffer, generation: number | null): void {
     const dim = buffer.length / Float32Array.BYTES_PER_ELEMENT;
     if (!this.vectorTableReady(dim)) return;
     const type = (this.db.pragma("table_info(nodes_vec)") as Array<{ name: string; type: string }>).find(column => column.name === 'embedding')?.type;
@@ -4305,12 +4302,15 @@ export class KnowledgeDB {
     const allowed = new Set(candidates.map(node => node.id));
     let rows: Array<{ id: string; generation: number | null; d: number }>;
     try {
+      // Годность (active/не просрочен/не refuted+abandoned) проверяется
+      // ТОЛЬКО в JS — по тому же allowed из getAllActiveNodesWithEmbeddings,
+      // что и гейт полноты ниже. SQL-предикаты с julianday расходились с
+      // JS-гейтом Date.parse и молча отключали нативный поиск всей БД
+      // на не-ISO valid_until (R1-1): результат и так ограничен allowed.
       rows = this.db.prepare(
         `SELECT v.id,v.generation,vector_distance_cos(v.embedding,vector32(?)) AS d
          FROM nodes_vec v JOIN nodes n ON n.id=v.id
          WHERE v.generation=? AND n.embedding_generation=? AND n.embedding IS NOT NULL AND n.removed_at IS NULL
-           AND n.status='active' AND COALESCE(n.epistemic_status,'') NOT IN ('refuted','abandoned')
-           AND (n.valid_until IS NULL OR julianday(n.valid_until)>=julianday('now'))
          ORDER BY d,v.id`
       ).all(queryJson, active.generation, active.generation) as typeof rows;
     } catch { return null; }

@@ -94,7 +94,7 @@ describe("P06 native full aggregate acceptance", () => {
       const bytes = Buffer.alloc(8);
       bytes.writeFloatLE(0.25, 0);
       bytes.writeFloatLE(-0.5, 4);
-      db.upsertVector("duplicate", bytes);
+      db.upsertVector("duplicate", bytes, null);
       expect(db.vectorSupportOk()).toBe(true);
       const plan = describeConsolidation(db, "keep", "duplicate");
       mergeNodes(db, "keep", "duplicate", { expect: plan.base });

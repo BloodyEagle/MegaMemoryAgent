@@ -42,8 +42,8 @@ describe("P10 public reembed A-01", () => {
     db.setMetaValue("embed_dim", "2");
     const old = vector(1, 0);
     db.execSqlRun("UPDATE nodes SET embedding = @embedding", { embedding: old });
-    db.upsertVector("first", old);
-    db.upsertVector("second", old);
+    db.upsertVector("first", old, null);
+    db.upsertVector("second", old, null);
     expect(db.vectorSupportOk()).toBe(true);
     expect(db.vectorTableCount()).toBe(2);
     let calls = 0;

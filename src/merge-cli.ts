@@ -287,6 +287,9 @@ export async function runResolve(args: string[]): Promise<void> {
         process.exit(1);
       }
 
+      // R1-7: осознанная коэрция на пути ЗАПИСИ resolve — битые refs не
+      // роняют команду и не стираются (в отличие от строгого чтения в
+      // conflicts --json); смена семантики — follow-up.
       const parseRefs = (raw: string | null): string[] | undefined => {
         if (!raw) return undefined;
         try {

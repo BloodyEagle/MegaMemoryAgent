@@ -539,12 +539,10 @@ export function buildTaskContext(
       const planTests = readingPlan.some((r) => {
         const row = db.getNode(r.node_id);
         if (!row) return false;
-        try {
-          const parsed: unknown = JSON.parse(row.file_refs ?? "null");
-          return Array.isArray(parsed) && parsed.some((x) => typeof x === "string" && isTestRef(x));
-        } catch {
-          return false;
-        }
+        // W4.3/R2-4: тот же строгий парсер, что и в placedTests — один ответ
+        // на битые refs во всём файле.
+        const refs = parseJsonArrayOfStrings(row.file_refs);
+        return refs !== null && refs.some((x) => isTestRef(x));
       });
       if (placedTests || planTests) {
         covered.push(category);

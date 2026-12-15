@@ -82,29 +82,37 @@ export function runGit(args: string[], cwd: string, maxBuffer: number): Promise<
     const child = spawn("git", args, { cwd, windowsHide: true });
     const chunks: Buffer[] = [];
     let total = 0;
+    // RV-09 (W3.3): после первого settle поздние события не мутируют chunks
+    // и не звают resolve/reject повторно.
+    let settled = false;
+    const settle = (done: () => void): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      done();
+    };
     const timer = setTimeout(() => {
       child.kill();
-      reject(new Error("git timed out"));
+      settle(() => reject(new Error("git timed out")));
     }, 10_000);
     child.stdout.on("data", (chunk: Buffer) => {
+      if (settled) return;
       total += chunk.length;
       if (total > maxBuffer) {
         child.kill();
-        clearTimeout(timer);
-        reject(new Error("git output exceeded the buffer"));
+        settle(() => reject(new Error("git output exceeded the buffer")));
         return;
       }
       chunks.push(chunk);
     });
     child.stderr.resume();
     child.on("error", (err) => {
-      clearTimeout(timer);
-      reject(err);
+      settle(() => reject(err));
     });
     child.on("close", (code) => {
-      clearTimeout(timer);
-      if (code === 0) resolve(Buffer.concat(chunks));
-      else reject(new Error(`git ${args[0]} exited with ${code}`));
+      if (settled) return;
+      if (code === 0) settle(() => resolve(Buffer.concat(chunks)));
+      else settle(() => reject(new Error(`git ${args[0]} exited with ${code}`)));
     });
   });
 }
