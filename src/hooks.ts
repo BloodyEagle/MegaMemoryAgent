@@ -26,7 +26,7 @@ ${end}`;
 
 function git(repo: string, args: string[], optional = false): string | undefined {
   const result = spawnSync("git", args, {
-    cwd: repo, encoding: "utf8", shell: false, timeout: 30_000,
+    cwd: repo, encoding: "utf8", shell: false, timeout: 30_000, windowsHide: true,
   });
   if (result.error) throw new Error(`megamemory hooks: не удалось запустить Git: ${result.error.message}`, { cause: result.error });
   if (result.signal || result.status === null) throw new Error("megamemory hooks: Git не завершился.");

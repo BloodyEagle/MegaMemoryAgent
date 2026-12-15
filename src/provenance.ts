@@ -2,6 +2,7 @@ import fs from "fs";
 import path from "path";
 import type { KnowledgeDB } from "./db.js";
 import { clipText } from "./text-clip.js";
+import { parseJsonArrayOfStrings } from "./json-refs.js";
 import { isNodeExpired } from "./db.js";
 import type { NodeRow } from "./types.js";
 import type {
@@ -133,12 +134,10 @@ export function isUngrounded(db: KnowledgeDB, node: NodeRow): boolean {
  */
 export function isUngroundedRow(node: NodeRow, hasLiveOutgoingInformedBy: boolean): boolean {
   if (hasLiveOutgoingInformedBy) return false;
-  try {
-    const refs = node.file_refs ? (JSON.parse(node.file_refs) as unknown) : null;
-    if (Array.isArray(refs) && refs.length > 0) return false;
-  } catch {
-    // unparseable refs anchor nothing
-  }
+  // R2-4: тот же строгий парсер, что у остальных потребителей — узел с
+  // нечитаемыми refs не считается заземлённым якорем.
+  const refs = parseJsonArrayOfStrings(node.file_refs);
+  if (refs !== null && refs.length > 0) return false;
   if (node.epistemic_status === "validated") {
     const scope = parseScope(node.status_scope);
     if (scope && scope.artifact && validationState(node) === "current") return false;
@@ -158,23 +157,27 @@ function normalizeRef(ref: string): string {
  * same node.
  */
 export function resolveFileRef(db: KnowledgeDB, ref: string): NodeRow | undefined {
+  // W2.4: предфильтр — по БАЗОВОМУ имени без кавычек: в хранимом JSON
+  // `["src/module/impl.ts"]` кавычки стоят вокруг всего пути, поэтому
+  // `%"impl.ts"%` не матчился бы. `%impl.ts%` шире (пересовпадение безвредно —
+  // точное решение принимает JS-проход ниже), зато ловит и `path:lines`, и
+  // `\`-пути. Без ESCAPE: в libsql `ESCAPE '\\'` — двухсимвольная строка и
+  // даёт SQLITE_ERROR.
+  const norm = normalizeRef(ref);
+  const base = path.basename(norm);
+  // R2-2: пустой ref (пустая строка, "/", ".") не матчится ни с чем —
+  // ранний выход вместо полного скана таблицы с getNode на каждую строку.
+  if (base.length === 0) return undefined;
   const rows = db.execSqlAll(
     "SELECT id FROM nodes WHERE removed_at IS NULL AND file_refs LIKE ? ORDER BY LENGTH(id), id",
-    `%"${ref}"%`
+    `%${base}%`
   ) as Array<{ id: string }>;
-  const norm = normalizeRef(ref);
   for (const { id } of rows) {
     const node = db.getNode(id);
     if (!node || !node.file_refs) continue;
-    let refs: unknown;
-    try {
-      refs = JSON.parse(node.file_refs);
-    } catch {
-      continue;
-    }
-    if (!Array.isArray(refs)) continue;
+    const refs = parseJsonArrayOfStrings(node.file_refs);
+    if (!refs) continue;
     for (const r of refs) {
-      if (typeof r !== "string") continue;
       if (r === ref || normalizeRef(r) === norm) return node;
     }
   }

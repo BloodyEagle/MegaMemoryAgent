@@ -296,8 +296,10 @@ export async function observeGitState(root: string): Promise<GitDirtyState> {
     if (entry.length < 4) continue;
     const xy = entry.slice(0, 2);
     const rest = entry.slice(3).replace(/\\/g, "/");
-    // -z формат: переименование — ДВА поля (новый путь, затем исходный).
-    if (xy[0] === "R" || xy[1] === "R") {
+    // -z формат: переименование И копирование — ДВА поля (новый путь, затем
+    // исходный); без учёта C поля сдвигались и следующий элемент
+    // парсился как статусная запись (RV-10/W3.3).
+    if (xy[0] === "R" || xy[1] === "R" || xy[0] === "C" || xy[1] === "C") {
       const orig = (fields[i + 1] ?? "").replace(/\\/g, "/");
       i += 1;
       state.renamed.push(`${orig} -> ${rest}`);

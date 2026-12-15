@@ -44,6 +44,23 @@ function makeExtractor(): unknown {
   return ext;
 }
 
+/** Экстрактор, dispose которого бросает синхронно (план 43, A02). */
+function makeThrowingExtractor(): unknown {
+  const ext = makeExtractor();
+  (ext as { dispose: () => Promise<void> }).dispose = () => {
+    throw new Error("dispose boom");
+  };
+  return ext;
+}
+
+/** Экстрактор, dispose которого возвращает reject (план 43, A02). */
+function makeRejectingDisposeExtractor(): unknown {
+  const ext = makeExtractor();
+  (ext as { dispose: () => Promise<void> }).dispose = () =>
+    Promise.reject(new Error("dispose async boom"));
+  return ext;
+}
+
 vi.mock("@huggingface/transformers", () => ({
   pipeline: () =>
     new Promise((resolve, reject) => {
@@ -158,5 +175,50 @@ describe("R-03a: extractor singleton races", () => {
 
     expect(em.isModelLoaded()).toBe(true);
     expect(h.disposed[0]).toBe(1); // старая сессия dispose-ится ровно один раз
+  });
+
+  it("A02 (план 43): dispose бросает синхронно — процесс жив, модель перезагружается", async () => {
+    const em = await importEmbeddings("30");
+    const p1 = em.embed("first");
+    await tick();
+    h.loads[0]!.resolve(makeThrowingExtractor());
+    await tick();
+    h.extractorCalls[0]![0]!.resolve({ data: new Float32Array(384) });
+    await p1;
+
+    // idle-таймер: dispose бросает синхронно — до W3.3 это роняло процесс
+    await tick(80);
+    expect(em.isModelLoaded()).toBe(false);
+
+    const p2 = em.embed("second");
+    await tick();
+    expect(h.loads.length).toBe(2); // следующий embed перезагружает модель
+    h.loads[1]!.resolve(makeExtractor());
+    await tick();
+    h.extractorCalls[1]![0]!.resolve({ data: new Float32Array(384) });
+    await p2;
+    expect(em.isModelLoaded()).toBe(true);
+  });
+
+  it("A02 (план 43): dispose возвращает отказавший промис — процесс жив, модель перезагружается", async () => {
+    const em = await importEmbeddings("30");
+    const p1 = em.embed("first");
+    await tick();
+    h.loads[0]!.resolve(makeRejectingDisposeExtractor());
+    await tick();
+    h.extractorCalls[0]![0]!.resolve({ data: new Float32Array(384) });
+    await p1;
+
+    await tick(80);
+    expect(em.isModelLoaded()).toBe(false);
+
+    const p2 = em.embed("second");
+    await tick();
+    expect(h.loads.length).toBe(2);
+    h.loads[1]!.resolve(makeExtractor());
+    await tick();
+    h.extractorCalls[1]![0]!.resolve({ data: new Float32Array(384) });
+    await p2;
+    expect(em.isModelLoaded()).toBe(true);
   });
 });

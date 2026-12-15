@@ -196,11 +196,20 @@ export async function askPort(currentPort: number): Promise<number | null> {
  * Validate a port number. Returns an error message or null if valid.
  */
 export function validatePort(value: unknown, rawInput?: string): string | null {
+  // W3.3: сырой ввод обязан быть строго числовым — иначе «4321abc» и « 4321»
+  // проходят как 4321 (parseInt отбрасывает хвост). Пустое значение — отказ.
+  if (rawInput !== undefined) {
+    if (!/^\d+$/.test(rawInput)) {
+      return `Invalid port '${rawInput}'. Port must be a number between 1 and 65535.`;
+    }
+    const parsed = parseInt(rawInput, 10);
+    if (!isNaN(parsed) && parsed >= 1 && parsed <= 65535) return null;
+    return `Invalid port '${rawInput}'. Port must be a number between 1 and 65535.`;
+  }
   if (typeof value === "number" && !isNaN(value) && value >= 1 && value <= 65535) {
     return null;
   }
-  const display = rawInput ?? String(value);
-  return `Invalid port '${display}'. Port must be a number between 1 and 65535.`;
+  return `Invalid port '${String(value)}'. Port must be a number between 1 and 65535.`;
 }
 
 // ---- Readonly opening for read-only commands ----

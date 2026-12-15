@@ -574,8 +574,24 @@ function buildCodexToml(runtime: CommandRuntime): string {
 }
 
 function tomlKeySegment(part: string): string {
-  if (part.startsWith('"')) return JSON.parse(part) as string;
+  // W2.5: только одиночный сегмент. Составной dotted-ключ ("env"."FOO")
+  // сюда не приходит — его разбирает tomlDottedKey. JSON.parse обёрнут:
+  // невалидная строка не должна ронять установку.
+  if (part.startsWith('"')) {
+    try {
+      const parsed = JSON.parse(part) as unknown;
+      return typeof parsed === "string" ? parsed : part.slice(1, -1);
+    } catch {
+      return part.slice(1, -1);
+    }
+  }
   return part.startsWith("'") ? part.slice(1, -1) : part;
+}
+
+/** Разобрать dotted-ключ TOML (например "env"."FOO") в массив сегментов. */
+function tomlDottedKey(raw: string): string[] {
+  const parts = raw.match(/"(?:[^"\\]|\\.)*"|'[^']*'|[A-Za-z0-9_-]+/g);
+  return parts ? parts.map(tomlKeySegment) : [];
 }
 
 /** Normalize quoted or bare TOML dotted keys for exact table matching. */
@@ -632,8 +648,12 @@ function preserveCodexOptions(lines: string[], newSection: string): string {
     const assignment = /^\s*([^#=]+?)\s*=/.exec(lines[i]);
     if (!assignment) { kept.push(lines[i++]); continue; }
     const end = tomlValueEnd(lines, i);
-    const key = tomlKeySegment(assignment[1].trim());
-    if (key !== "command" && key !== "args") kept.push(...lines.slice(i, end));
+    // W2.5: dotted-ключи разбираем по сегментам (как в tomlHeaderKey), чтобы
+    // "env"."FOO" не падал на JSON.parse и не отфильтровывался как command/args.
+    const key = tomlDottedKey(assignment[1].trim());
+    if (!(key.length === 1 && (key[0] === "command" || key[0] === "args"))) {
+      kept.push(...lines.slice(i, end));
+    }
     i = end;
   }
   const options = kept.join("\n").replace(/\n*$/, "");

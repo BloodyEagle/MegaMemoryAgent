@@ -1,5 +1,6 @@
 import { createHash } from "crypto";
 import type { KnowledgeDB } from "./db.js";
+import { parseJsonArrayOfStrings } from "./json-refs.js";
 import type { EdgeRow, NodeRow } from "./types.js";
 
 /**
@@ -774,13 +775,8 @@ export function planConsolidation(input: ConsolidationPlanInput): ConsolidationP
   }
 
   for (const participant of [survivor, other]) {
-    if (participant.file_refs !== null) {
-      try {
-        const refs: unknown = JSON.parse(participant.file_refs);
-        if (!Array.isArray(refs) || refs.some(ref => typeof ref !== "string")) throw new Error("invalid refs");
-      } catch {
-        return rejectedPlan(survivor.id, other.id, base, `Unsupported file_refs payload for "${participant.id}"; nothing was written.`);
-      }
+    if (participant.file_refs !== null && parseJsonArrayOfStrings(participant.file_refs) === null) {
+      return rejectedPlan(survivor.id, other.id, base, `Unsupported file_refs payload for "${participant.id}"; nothing was written.`);
     }
   }
 
@@ -1153,6 +1149,10 @@ function applyConsolidationPlan(db: KnowledgeDB, plan: ConsolidationPlan): void 
     why: plan.finalWhy ?? undefined,
     file_refs: plan.fileRefs.length > 0 ? plan.fileRefs : undefined,
   });
+  // RF-2: объединённое summary — это новый текст; вектор предыдущей
+  // формулировки снимается, иначе reembed годный узел пропускает и поиск
+  // обслуживает устаревшую семантику.
+  if (plan.summaryCombines) db.clearNodeVector(plan.survivor);
 
   // F-03: дети, слоты, цепочки, артефакты, снимки и алиасы следуют за
   // выжившим — участники не теряются молча вместе с дублем.

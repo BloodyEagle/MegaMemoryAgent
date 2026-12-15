@@ -127,6 +127,8 @@ export function readRefLines(
     path: parsed.path,
     start_line: start,
     ...(overMax ? { lines: lines.slice(0, maxLines) } : { lines }),
-    truncated: overMax || end < endCapped ? true : false,
+    // W2.4: truncated = обрезка по maxLines ЛИБО запрошенный диапазон ушёл
+    // за EOF (end > endCapped). Прежнее `end < endCapped` было мёртвой ветвью.
+    truncated: overMax || end > endCapped,
   };
 }

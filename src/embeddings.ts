@@ -73,7 +73,13 @@ function scheduleIdleUnload(): void {
     // never be handed to a new caller mid-disposal. The next getExtractor
     // load repopulates the slot; this dispose does not touch it again.
     extractor = null;
-    void Promise.resolve(disposing.dispose?.());
+    // W3.3: dispose может бросить синхронно или вернуть отказавший промис —
+    // необработанное исключение из idle-колбэка недопустимо.
+    try {
+      void Promise.resolve(disposing.dispose?.()).catch(() => {});
+    } catch {
+      /* dispose отказал — слот уже обнулён, это не ошибка вызова */
+    }
   }, IDLE_MS);
   idleTimer.unref?.(); // the timer must not keep the process alive
 }

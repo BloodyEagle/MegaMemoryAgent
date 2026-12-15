@@ -5,6 +5,7 @@ import { spawn } from "node:child_process";
 import type { KnowledgeDB } from "./db.js";
 // 2.1.13 F2: разбор ссылок — один модуль для check_artifacts и bench.
 import { classifyRef, parseRef } from "./refs.js";
+import { parseJsonArrayOfStrings } from "./json-refs.js";
 import type {
   CheckArtifactsInput,
   CheckArtifactsOutput,
@@ -76,32 +77,42 @@ export async function hashFile(absPath: string): Promise<{ digest: string; size:
 /** Run git, collect stdout (bounded by the blob size we are willing to read). */
 export function runGit(args: string[], cwd: string, maxBuffer: number): Promise<Buffer> {
   return new Promise((resolve, reject) => {
-    const child = spawn("git", args, { cwd });
+    // W3.3: windowsHide — на Windows spawn консольных процессов не должен
+    // мигать окнами; на платформах без консоли опция безвредна.
+    const child = spawn("git", args, { cwd, windowsHide: true });
     const chunks: Buffer[] = [];
     let total = 0;
+    // RV-09 (W3.3): после первого settle поздние события не мутируют chunks
+    // и не звают resolve/reject повторно.
+    let settled = false;
+    const settle = (done: () => void): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      done();
+    };
     const timer = setTimeout(() => {
       child.kill();
-      reject(new Error("git timed out"));
+      settle(() => reject(new Error("git timed out")));
     }, 10_000);
     child.stdout.on("data", (chunk: Buffer) => {
+      if (settled) return;
       total += chunk.length;
       if (total > maxBuffer) {
         child.kill();
-        clearTimeout(timer);
-        reject(new Error("git output exceeded the buffer"));
+        settle(() => reject(new Error("git output exceeded the buffer")));
         return;
       }
       chunks.push(chunk);
     });
     child.stderr.resume();
     child.on("error", (err) => {
-      clearTimeout(timer);
-      reject(err);
+      settle(() => reject(err));
     });
     child.on("close", (code) => {
-      clearTimeout(timer);
-      if (code === 0) resolve(Buffer.concat(chunks));
-      else reject(new Error(`git ${args[0]} exited with ${code}`));
+      if (settled) return;
+      if (code === 0) settle(() => resolve(Buffer.concat(chunks)));
+      else settle(() => reject(new Error(`git ${args[0]} exited with ${code}`)));
     });
   });
 }
@@ -124,7 +135,9 @@ export async function hashGitBlob(
     const digest = createHash("sha256").update(content).digest("hex");
     return { digest, size: content.length };
   } catch (err) {
-    if (isGitMissing(err)) rethrowGitMissing(err);
+    // W3.3: ENOENT может значить и «нет git», и «нет каталога cwd». Отсутствующий
+    // каталог — это missing (не crash), а не «git не найден».
+    if (isGitMissing(err) && fs.existsSync(cwd)) rethrowGitMissing(err);
     return null;
   }
 }
@@ -166,7 +179,8 @@ export async function resolveGitRefSha(
     const out = (await runGit(["rev-parse", "--verify", spec], cwd, 4096)).toString("utf8").trim();
     return /^[0-9a-f]{40}$/.test(out) ? out : null;
   } catch (err) {
-    if (isGitMissing(err)) rethrowGitMissing(err);
+    // W3.3: отсутствующий каталог — missing, а не «git не найден».
+    if (isGitMissing(err) && fs.existsSync(cwd)) rethrowGitMissing(err);
     return null;
   }
 }
@@ -184,17 +198,8 @@ export function activeArtifactRows(
   node: { file_refs: string | null },
   rows: NodeArtifactRow[]
 ): NodeArtifactRow[] {
-  let refs: string[] = [];
-  if (node.file_refs) {
-    try {
-      const parsed: unknown = JSON.parse(node.file_refs);
-      if (Array.isArray(parsed)) {
-        refs = parsed.filter((r): r is string => typeof r === "string");
-      }
-    } catch {
-      refs = [];
-    }
-  }
+  // W4.3: единый безопасный разбор file_refs.
+  const refs = parseJsonArrayOfStrings(node.file_refs) ?? [];
   if (refs.length === 0) return [];
   const active = new Set(refs);
   return rows.filter((r) => active.has(r.ref));
@@ -266,15 +271,7 @@ export async function checkArtifacts(
     seen.add(nodeId);
     const node = db.getNode(nodeId);
     if (!node) continue;
-    let refs: string[] = [];
-    if (node.file_refs) {
-      try {
-        const parsed = JSON.parse(node.file_refs);
-        if (Array.isArray(parsed)) refs = parsed.filter((r) => typeof r === "string");
-      } catch {
-        refs = [];
-      }
-    }
+    const refs = parseJsonArrayOfStrings(node.file_refs) ?? [];
     for (const ref of refs) {
       if (output.checked >= maxFiles) {
         output.truncated = true;

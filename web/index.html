@@ -1189,6 +1189,10 @@ async function refreshHealthChip() {
 function toggleHealthPanel(h, issues) {
   let panel = document.getElementById('health-panel');
   if (panel) { panel.remove(); return; }
+  // W2.2: health и tokens — одинаковый угол; открывая один, закрываем другой,
+  // чтобы панели не наезжали друг на друга.
+  const tokensPanel = document.getElementById('tokens-panel');
+  if (tokensPanel) tokensPanel.remove();
   panel = document.createElement('div');
   panel.id = 'health-panel';
   panel.style.cssText = 'position:fixed;right:12px;bottom:52px;background:#161a26ee;border:1px solid #64748b44;border-radius:12px;padding:10px 14px;font-size:10px;color:#94a3b8;max-width:360px;z-index:50;font-family:inherit';
@@ -1213,6 +1217,9 @@ function toggleHealthPanel(h, issues) {
 function renderTokensPanel(usage) {
   const el = document.getElementById('stats');
   if (!el || !usage) return;
+  // W2.2: открытие tokens закрывает health (общий угол — см. toggleHealthPanel).
+  const healthPanel = document.getElementById('health-panel');
+  if (healthPanel) healthPanel.remove();
   let panel = document.getElementById('tokens-panel');
   if (!panel) {
     panel = document.createElement('div');
@@ -1280,7 +1287,7 @@ async function openConsolidate() {
 
 let ccState = null;
 
-function ccSurivorIds(state) {
+function ccSurvivorIds(state) {
   const survivorId = state.survivor === 'A' ? state.a : state.b;
   const otherId = state.survivor === 'A' ? state.b : state.a;
   return { survivorId, otherId };
@@ -1397,7 +1404,7 @@ async function loadConsolidatePreview() {
 
   const implicitSurvivor = state.older || state.a;
   const orientation = state.survivor
-    ? ccSurivorIds(state)
+    ? ccSurvivorIds(state)
     : { survivorId: implicitSurvivor, otherId: implicitSurvivor === state.a ? state.b : state.a };
   const side = orientation.survivorId === state.a ? 'A' : 'B';
   const invalidation = state.invalidation;
@@ -1460,7 +1467,7 @@ async function submitConsolidateMerge() {
   if (timelineMode || timelineLoading) return;
   const state = ccState;
   if (!state || state.busy || state.merged) return;
-  const { survivorId, otherId } = ccSurivorIds(state);
+  const { survivorId, otherId } = ccSurvivorIds(state);
   const bundle = state.bundle;
   const bundleOk = Boolean(bundle && bundle.ok && bundle.side === state.survivor);
   const planOk = bundleOk && !bundle.data.rejection && bundle.data.survivor === survivorId;
@@ -1658,7 +1665,7 @@ function renderConsolidatePreview() {
   const panel = document.getElementById('consolidate-preview');
   if (!panel || !ccState) return;
   const state = ccState;
-  const { survivorId, otherId } = ccSurivorIds(state);
+  const { survivorId, otherId } = ccSurvivorIds(state);
 
   let h = `<div class="cc-head"><span class="cc-title">consolidate preview</span>`;
   h += `<span class="cc-meta">similarity ${state.similarity !== null ? (Number(state.similarity) * 100).toFixed(1) + '%' : '?'} · recommendation: older ${esc(state.older || '?')}</span>`;

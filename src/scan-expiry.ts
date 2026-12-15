@@ -40,7 +40,7 @@ const SCAN_EXCLUDED_KINDS = new Set(["digest", "task"]);
 /** Признаки журнального/состоянийого саммари (2.1.12 F5). */
 export const JOURNAL_MARKERS: Array<[string, RegExp]> = [
   ["дата", /\b\d{4}-\d{2}-\d{2}\b/],
-  ["PR", /\b#\d+\b|\bPR\s+#?\d+/i],
+  ["PR", /(?:^|[^\w])#\d+\b|\bPR\s+#?\d+/i],
   ["релиз", /\b\d+\.\d+\.\d+\b/],
   ["не начато", /не начат|not started/i],
   ["не влито", /не влит|not merged/i],
@@ -104,7 +104,13 @@ interface ScanOptions {
 function repoTags(repoPath: string): string[] {
   let tags: string;
   try {
-    tags = execFileSync("git", ["tag", "--list"], { cwd: repoPath, encoding: "utf-8" });
+    tags = execFileSync("git", ["tag", "--list"], {
+      cwd: repoPath,
+      encoding: "utf-8",
+      timeout: 10_000,
+      maxBuffer: 16 * 1024 * 1024,
+      windowsHide: true,
+    });
   } catch (err) {
     // §7 B4.8: ошибка git — явная ошибка, не «кандидатов нет».
     throw new ScanError(
@@ -113,7 +119,7 @@ function repoTags(repoPath: string): string[] {
         `Скан не завершён — это не пустой результат; убери --repo или почини путь.`
     );
   }
-  return tags.split("\n");
+  return tags.split(/\r?\n/).map((t) => t.trim()).filter(Boolean);
 }
 
 /**
@@ -228,8 +234,17 @@ export function renderScanText(report: ScanReport): string {
   }));
   const cols = ["id", "kind", "created", "supports", "valid_until", "journal", "contradictions"] as const;
   const width: Record<string, number> = {};
-  for (const c of cols) width[c] = Math.max(c.length, ...rows.map((r) => String(r[c]).length));
-  const line = (cells: string[]) => cells.map((c) => c.padEnd(width[c])).join("  ");
+  for (const c of cols) {
+    let max = c.length;
+    for (const r of rows) {
+      const len = String(r[c]).length;
+      if (len > max) max = len;
+    }
+    width[c] = max;
+  }
+  // W2.1: ширина и рендер — циклами, без spread ...rows.map: на больших базах
+  // массив аргументов превышал лимит стека вызовов.
+  const line = (cells: string[]) => cells.map((cell, i) => cell.padEnd(width[cols[i]])).join("  ");
   const out: string[] = [line(cols as unknown as string[]), cols.map((c) => "-".repeat(width[c])).join("  ")];
   for (const r of rows) out.push(line(cols.map((c) => r[c])));
   out.push("");
