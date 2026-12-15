@@ -1,5 +1,65 @@
 # Changelog
 
+## 2.15.0 (2026-12-15)
+
+### Behaviour changes
+
+- `resolve_conflict` and digest builds fail with `version_conflict` when the active vector
+  generation changes during embedding; before, such a write completed and left the node
+  without a current vector.
+- A write that leaves a node not vector-eligible (past `valid_until`, `refuted`, `abandoned`,
+  `superseded`, `deprecated`) is applied and the node's vector is cleared instead of published.
+- File refs that are not an array of strings are treated as "no refs" by one shared strict
+  parser across artifacts, consolidation, digest sources, conflict listing, provenance,
+  task context and stub detection; before, some readers skipped only the non-string items.
+- Exported child summaries longer than 160 UTF-16 code units end with an ellipsis.
+- `--port` is parsed strictly: `--port=N` is accepted; `4321abc` and an empty value are rejected.
+- Short English summaries with a claim verb are no longer rejected as stubs; verbs match on
+  word boundaries, so "causes" is no longer read as "uses".
+- `megamemory conflicts --json` prints `file_refs: null` when the refs are not an array of strings.
+- Trigram (CJK) search results are ordered by FTS rank.
+
+### Fixed
+
+- `update_concept` and `create_concept` no longer fail with a false
+  `version_conflict … vector input changed` when `summary` and a past `valid_until` change in
+  the same call, or when the summary of an expired, superseded, refuted or abandoned node is edited.
+- File-ref anchors, resolved conflict nodes and digests publish their vectors through the
+  generation CAS, so `nodes_vec` rows carry the active generation and take part in vector search.
+- A digest rebuild with `embed: false` (as `megamemory migrate` performs) clears the stale
+  vector of the previous wording instead of serving it under the active generation.
+- Consolidation clears the survivor's vector when the summaries are combined.
+- `vectorTopK` no longer falls back to JS when a node's `valid_until` is not ISO-parseable by
+  SQLite, and no longer falls back on more than 999 indexed nodes.
+- `list_conflicts` no longer fails on nodes whose `file_refs` are not valid JSON.
+- Search no longer returns soft-deleted nodes from the FTS5 and LIKE fallbacks; `_` and `%` are
+  literal in the default LIKE fallback.
+- `megamemory --db <path> serve` opens the given database.
+- Export file names always end with `.md` (trailing dashes from non-ASCII ids are stripped);
+  an unexpected `TypeError` in a Web route answers `500 Internal server error` instead of
+  `Malformed URL`.
+- `remove_concept` is atomic: a failure after the soft delete rolls the delete back.
+- Multi-line values in exported YAML frontmatter are escaped; `resolveFileRef` finds refs stored
+  as `path:lines` or with backslashes and exits early on empty refs; a range beyond EOF reports
+  `truncated: true`.
+- `KnowledgeDB` closes its handle when construction fails; `snapshotDb` no longer creates an
+  empty database when the source is missing; `install --target codex` keeps quoted dotted keys.
+- `mergeLifecycleStatus` compares `valid_until` by instant, not lexically; a failed `ROLLBACK`
+  no longer masks the original error.
+- `check_artifacts` treats a non-existent `--repo` directory as missing, not as "git not found".
+- Expiry scan: column widths render without a stack overflow on large bases, `#123` markers
+  are detected after punctuation but not inside words, `git tag` CRLF output is handled.
+- Web Explorer: the health and token panels close each other; `ccSurvivorIds` typo.
+
+### Internal
+
+- Dependency cycles: 0 (`db.ts` ↔ `stub.ts` broken by `SqlQueryReader`).
+- `tools.ts`: `id-text.ts`, `measure-payload.ts`, `task-rotation.ts` extracted; re-exports
+  keep the API.
+- One `parseJsonArrayOfStrings` (`json-refs.ts`) replaces ad-hoc `JSON.parse` of `file_refs`
+  in artifacts, consolidation, digest sources, conflicts, provenance, task context, stub
+  detection and the `created_via` backfills.
+
 ## 2.14.3 (2026-12-07)
 
 ### Fixed
