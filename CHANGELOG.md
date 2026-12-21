@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `megamemory sync init|pull|push|status|uninstall` for syncing per-project knowledge graphs across
+  git branches and machines via a tracked `.megamemory/shared.db` snapshot (`VACUUM INTO` without
+  `timeline`/`usage`), a git-ignored `.megamemory/base.db` 3-way ancestor, and cross-platform POSIX
+  sh hooks (`post-merge`, `post-rewrite`, `post-checkout`).
+- In-place live application (`sync pull`) inside a single `BEGIN IMMEDIATE` transaction with
+  pre-sync backups (`.megamemory/backups/pre-sync-*.db`, last 5 kept), preserving local
+  `meta`/`timeline`/`usage` and updating `nodes_vec` only for changed nodes via generation CAS —
+  running MCP servers see new nodes without restart and without Windows `EBUSY`/`EPERM` file
+  replacement errors.
+- `sync pull --resolve-conflict` to resolve git binary conflicts on `.megamemory/shared.db` in both
+  merge and rebase flows by inspecting index stages `:2:`/`:3:` against `base.db`, plus
+  `sync pull --adopt-base`, `--dry-run` for `pull`/`push`, and `--quiet` for hooks.
+- `megamemory merge <FILE1> <FILE2> --base <FILE>` 3-way merge support: resolves one-sided edits
+  without false conflicts, propagates conflict resolutions, keeps nodes with live `informed_by`
+  supporters alive as a conflict group on remote tombstones, and avoids carrying stale support
+  confirmations onto a replaced edge.
+
+### Behaviour changes
+
+- `megamemory hooks` now uses a shared byte-preserving managed-block engine (keeping existing
+  `commit-msg` behavior unchanged while preserving file line endings for `.gitignore` and
+  `.gitattributes` managed blocks used by `sync`).
+
 ## 2.15.0 (2026-12-15)
 
 ### Behaviour changes
