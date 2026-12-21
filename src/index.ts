@@ -29,7 +29,7 @@ const MCP_INSTRUCTIONS = `MegaMemory ${VERSION}: перед задачей вы�
 
 const HELP = buildHelp(VERSION);
 
-const KNOWN_COMMANDS = new Set(["install", "hooks", "serve", "stats", "merge", "conflicts", "resolve", "repair-ids", "migrate", "reembed", "consolidate", "digest", "export", "doctor", "eval", "guide", "bench", "expire", "telemetry-report", "--help", "-h", "--version", "-v"]);
+const KNOWN_COMMANDS = new Set(["install", "hooks", "sync", "serve", "stats", "merge", "conflicts", "resolve", "repair-ids", "migrate", "reembed", "consolidate", "digest", "export", "doctor", "eval", "guide", "bench", "expire", "telemetry-report", "--help", "-h", "--version", "-v"]);
 
 function parseFlags(args: string[]): { port?: number; rawPort?: string; host?: string } {
   // W3.3: строгий разбор --port — поддержка `--port=N`, отказ на пустом
@@ -74,6 +74,18 @@ switch (cmd) {
     try {
       const { runHooks } = await import("./hooks.js");
       runHooks(commandArgs);
+      process.exit(0);
+    } catch (err) {
+      errorBold(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
+    break;
+  }
+
+  case "sync": {
+    try {
+      const { runSync } = await import("./sync-cli.js");
+      await runSync(commandArgs);
       process.exit(0);
     } catch (err) {
       errorBold(err instanceof Error ? err.message : String(err));

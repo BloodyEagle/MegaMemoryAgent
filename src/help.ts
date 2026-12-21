@@ -13,6 +13,7 @@ ${pc.bold("Commands:")}
   ${pc.cyan("(no command)")}    Start the MCP stdio server ${pc.dim("(invoked by your editor; global database/repository options apply)")}
   ${pc.cyan("install")}         Configure integrations ${pc.dim("[--target NAME[,NAME...]]; default: interactive")}
   ${pc.cyan("hooks")}           Manage the local commit-msg memory gate ${pc.dim("install|uninstall|status [--repo PATH]; default: current directory; no database, no network")}
+  ${pc.cyan("sync")}            Sync the live database via tracked shared.db ${pc.dim("init|pull|push|status|uninstall [--repo PATH] [--dry-run] [--quiet] [--resolve-conflict] [--adopt-base]; --db PATH")}
   ${pc.cyan("serve")}           Start the loopback-only web explorer ${pc.dim("[--port PORT] [--host HOST]; --db PATH")}
   ${pc.cyan("stats")}           Show graph statistics ${pc.dim("[--prune] [--funnel] [--health] [--window 7d|30d|all] [--json]; --db PATH")}
   ${pc.cyan("merge")}           Merge databases ${pc.dim("<FILE1> <FILE2> [--into FILE] [--base FILE] [--left-label NAME] [--right-label NAME]")}
