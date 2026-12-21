@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { valueFlag } from "./cli-flags.js";
 import { resolveDbPath } from "./db-path.js";
@@ -113,7 +114,25 @@ export async function runSync(args: string[]): Promise<void> {
     return;
   }
 
-  const dbPath = resolveDbPath(args, { allowCreate: true });
+  const explicitDb = valueFlag(args, "--db");
+  const envDb = process.env.MEGAMEMORY_DB_PATH?.trim();
+  let dbPath: string;
+  if (!explicitDb && !envDb && parsed.repo) {
+    // Plan 44 (P2-3): honor --repo when --db and MEGAMEMORY_DB_PATH are not explicitly set.
+    const probe = spawnSync("git", ["rev-parse", "--show-toplevel"], {
+      cwd: path.resolve(parsed.repo),
+      encoding: "utf8",
+      shell: false,
+      timeout: 30_000,
+      windowsHide: true,
+    });
+    const baseDir = probe.status === 0 && probe.stdout.trim()
+      ? probe.stdout.trim()
+      : path.resolve(parsed.repo);
+    dbPath = path.join(baseDir, ".megamemory", "knowledge.db");
+  } else {
+    dbPath = resolveDbPath(args, { allowCreate: true });
+  }
 
   if (parsed.subcommand === "pull") {
     const res = await syncPull({

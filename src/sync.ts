@@ -252,17 +252,24 @@ function compareKnowledgeFiles(pathA: string, pathB: string): boolean {
 }
 
 /**
- * Update `base.db` in-place via a single transaction (never renaming/unlinking `base.db`).
+ * Update `base.db` in-place via a single transaction (never renaming/unlinking `base.db`),
+ * optionally recording `sync_shared_sha256` atomically in `base.db`'s `meta` table.
  * @param basePath Path to base.db.
  * @param sourcePath Path to the snapshot to copy into base.db.
+ * @param sharedSha Optional sha256 of the published/applied `shared.db`.
  */
-export function updateBaseFrom(basePath: string, sourcePath: string): void {
+export function updateBaseFrom(basePath: string, sourcePath: string, sharedSha?: string): void {
   fs.mkdirSync(path.dirname(basePath), { recursive: true });
   const baseDb = new KnowledgeDB(basePath);
   try {
     const srcDb = new KnowledgeDB(sourcePath, { readonly: true });
     try {
-      replaceKnowledge(baseDb, srcDb);
+      baseDb.runInTransaction(() => {
+        replaceKnowledge(baseDb, srcDb);
+        if (sharedSha !== undefined) {
+          baseDb.setMetaValue(SYNC_SHA_META_KEY, sharedSha);
+        }
+      });
     } finally {
       srcDb.close();
     }
@@ -457,20 +464,29 @@ function runGitBuffer(cwd: string, args: string[]): { status: number; stdout: Bu
 async function applySharedSourceIntoLive(
   paths: SyncPaths,
   sharedSourcePath: string,
-  opts: { dryRun?: boolean; updateSharedSha?: boolean; skipFastExit?: boolean },
+  opts: {
+    dryRun?: boolean;
+    skipFastExit?: boolean;
+    skipBaseUpdate?: boolean;
+    /** Explicit 3-way ancestor override (e.g. git stage :1: during --resolve-conflict; null forces 2-way). */
+    baseOverride?: string | null;
+    sharedShaOverride?: string;
+  },
 ): Promise<SyncPullResult> {
   assertCompatibleSchema(sharedSourcePath, paths.livePath);
 
-  const sharedSha = sha256File(sharedSourcePath);
+  const sharedSha = opts.sharedShaOverride ?? sha256File(sharedSourcePath);
   const liveExists = fs.existsSync(paths.livePath);
   const baseExists = fs.existsSync(paths.basePath);
 
-  if (!opts.skipFastExit && liveExists) {
-    const recordedSha = readMetaReadonly(paths.livePath, SYNC_SHA_META_KEY);
+  // Plan 44 (P1-2 / P2-1): store and check sync_shared_sha256 in base.db (atomic with replaceKnowledge)
+  // so live.meta is never mutated (I5) and base.db can never drift out of sync with the fast-exit hash.
+  if (!opts.skipFastExit && liveExists && baseExists) {
+    const recordedSha = readMetaReadonly(paths.basePath, SYNC_SHA_META_KEY);
     if (recordedSha === sharedSha) {
       return { action: "up_to_date" };
     }
-    if (baseExists && compareKnowledgeFiles(sharedSourcePath, paths.basePath)) {
+    if (compareKnowledgeFiles(sharedSourcePath, paths.basePath)) {
       return { action: "up_to_date" };
     }
   }
@@ -478,23 +494,33 @@ async function applySharedSourceIntoLive(
   fs.mkdirSync(paths.dir, { recursive: true });
   sweepStaleTempFiles(paths.dir);
 
-  const tempMergedPath = makeTempDbPath(paths.dir, "merged");
-  let tempEmptyLeft: string | undefined;
+  const mergeBasePath = opts.baseOverride !== undefined
+    ? (opts.baseOverride ?? undefined)
+    : (baseExists ? paths.basePath : undefined);
+
+  const tempPaths: string[] = [];
 
   try {
-    // Dry-run when live DB does not exist yet: simulate against an empty temporary DB without creating livePath.
-    if (opts.dryRun && !liveExists) {
-      tempEmptyLeft = makeTempDbPath(paths.dir, "empty");
-      const emptyDb = new KnowledgeDB(tempEmptyLeft);
-      emptyDb.close();
+    // Plan 44 (P2-2): dry-run never opens live DB in RW mode or holds BEGIN IMMEDIATE.
+    if (opts.dryRun) {
+      const tempMergedPath = makeTempDbPath(paths.dir, "merged");
+      tempPaths.push(tempMergedPath);
+      let leftPathForMerge = paths.livePath;
+      if (!liveExists) {
+        const tempEmptyLeft = makeTempDbPath(paths.dir, "empty");
+        tempPaths.push(tempEmptyLeft);
+        const emptyDb = new KnowledgeDB(tempEmptyLeft);
+        emptyDb.close();
+        leftPathForMerge = tempEmptyLeft;
+      }
 
       const engine = new MergeEngine();
-      const merge = engine.merge(tempEmptyLeft, sharedSourcePath, tempMergedPath, {
-        base: baseExists ? paths.basePath : undefined,
+      const merge = engine.merge(leftPathForMerge, sharedSourcePath, tempMergedPath, {
+        base: mergeBasePath,
         leftLabel: "local",
         rightLabel: "remote",
       });
-      const leftRo = new KnowledgeDB(tempEmptyLeft, { readonly: true });
+      const leftRo = new KnowledgeDB(leftPathForMerge, { readonly: true });
       const mergedRo = new KnowledgeDB(tempMergedPath, { readonly: true });
       try {
         const counts = computeApplyPlanCounts(leftRo, mergedRo);
@@ -537,45 +563,24 @@ async function applySharedSourceIntoLive(
     try {
       try {
         live.runInTransaction(() => {
-          // Ensure a clean temp path on retry after SQLITE_BUSY.
-          bestEffortUnlink(tempMergedPath);
+          // Plan 44 (P1-4): allocate a fresh temp path on every retry attempt so a
+          // Windows handle retained by libsql from an earlier failed attempt never collides.
+          const attemptMergedPath = makeTempDbPath(paths.dir, "merged");
+          tempPaths.push(attemptMergedPath);
           const engine = new MergeEngine();
-          const merge = engine.merge(paths.livePath, sharedSourcePath, tempMergedPath, {
-            base: baseExists ? paths.basePath : undefined,
+          const merge = engine.merge(paths.livePath, sharedSourcePath, attemptMergedPath, {
+            base: mergeBasePath,
             leftLabel: "local",
             rightLabel: "remote",
           });
           mergeResult = merge;
 
-          if (opts.dryRun) {
-            const mergedRo = new KnowledgeDB(tempMergedPath, { readonly: true });
-            try {
-              const counts = computeApplyPlanCounts(live, mergedRo);
-              throw new DryRunAbort(
-                {
-                  ...counts,
-                  conceptConflicts: merge.conceptConflicts,
-                  edgeConflicts: merge.edgeConflicts,
-                  resolvedByBase: merge.resolvedByBase ?? 0,
-                  protectedTombstones: merge.protectedTombstones ?? 0,
-                },
-                merge,
-              );
-            } finally {
-              mergedRo.close();
-            }
-          }
-
           backupPath = createPreSyncBackup(paths.livePath, paths.backupsDir);
-          const mergedRo = new KnowledgeDB(tempMergedPath, { readonly: true });
+          const mergedRo = new KnowledgeDB(attemptMergedPath, { readonly: true });
           try {
             applyResult = applyIntoLive(live, mergedRo);
           } finally {
             mergedRo.close();
-          }
-
-          if (opts.updateSharedSha !== false) {
-            live.setMetaValue(SYNC_SHA_META_KEY, sharedSha);
           }
         });
       } catch (err) {
@@ -595,7 +600,9 @@ async function applySharedSourceIntoLive(
       live.close();
     }
 
-    updateBaseFrom(paths.basePath, sharedSourcePath);
+    if (!opts.skipBaseUpdate) {
+      updateBaseFrom(paths.basePath, sharedSourcePath, sharedSha);
+    }
     return {
       action: "applied",
       merge: mergeResult,
@@ -603,8 +610,7 @@ async function applySharedSourceIntoLive(
       backupPath,
     };
   } finally {
-    bestEffortUnlink(tempMergedPath);
-    if (tempEmptyLeft) bestEffortUnlink(tempEmptyLeft);
+    for (const p of tempPaths) bestEffortUnlink(p);
   }
 }
 
@@ -625,9 +631,10 @@ export async function syncPull(options: SyncPullOptions): Promise<SyncPullResult
     if (!fs.existsSync(paths.sharedPath)) {
       throw new Error(`megamemory sync pull --adopt-base: файл ${paths.sharedPath} не найден.`);
     }
+    const sharedSha = sha256File(paths.sharedPath);
     return withTempReadCopy(paths.sharedPath, paths.dir, (sharedCopy) => {
       assertCompatibleSchema(sharedCopy, paths.livePath);
-      updateBaseFrom(paths.basePath, sharedCopy);
+      updateBaseFrom(paths.basePath, sharedCopy, sharedSha);
       let divergedNodes = 0;
       if (fs.existsSync(paths.livePath)) {
         const diff = diffNodesSummary(paths.livePath, sharedCopy);
@@ -646,6 +653,7 @@ export async function syncPull(options: SyncPullOptions): Promise<SyncPullResult
     const repoRoot = rootRes.stdout.trim();
     const relShared = path.relative(repoRoot, paths.sharedPath).split(path.sep).join("/");
 
+    const stage1 = runGitBuffer(repoRoot, ["show", `:1:${relShared}`]);
     const stage2 = runGitBuffer(repoRoot, ["show", `:2:${relShared}`]);
     const stage3 = runGitBuffer(repoRoot, ["show", `:3:${relShared}`]);
     if (stage2.status !== 0 || stage3.status !== 0 || stage2.stdout.length === 0 || stage3.stdout.length === 0) {
@@ -662,11 +670,18 @@ export async function syncPull(options: SyncPullOptions): Promise<SyncPullResult
     }
 
     fs.mkdirSync(paths.dir, { recursive: true });
+    const stage1Path = stage1.status === 0 && stage1.stdout.length > 0 ? makeTempDbPath(paths.dir, "stage1") : null;
     const stage2Path = makeTempDbPath(paths.dir, "stage2");
     const stage3Path = makeTempDbPath(paths.dir, "stage3");
     try {
+      if (stage1Path) fs.writeFileSync(stage1Path, stage1.stdout);
       fs.writeFileSync(stage2Path, stage2.stdout);
       fs.writeFileSync(stage3Path, stage3.stdout);
+
+      // Plan 44 (P2-6): validate schema of conflict stages before opening via KnowledgeDB.
+      assertCompatibleSchema(stage2Path, paths.livePath);
+      assertCompatibleSchema(stage3Path, paths.livePath);
+      if (stage1Path) assertCompatibleSchema(stage1Path, paths.livePath);
 
       const s2EqBase = compareKnowledgeFiles(stage2Path, paths.basePath);
       const s3EqBase = compareKnowledgeFiles(stage3Path, paths.basePath);
@@ -685,32 +700,25 @@ export async function syncPull(options: SyncPullOptions): Promise<SyncPullResult
         );
       }
 
+      // Plan 44 (P0-1): use git stage :1: as the true 3-way common ancestor (or null for 2-way on add/add),
+      // NEVER local base.db (which already equals the local pushed branch!).
       if (options.dryRun) {
         return await applySharedSourceIntoLive(paths, remoteStagePath, {
           dryRun: true,
-          updateSharedSha: false,
           skipFastExit: true,
+          skipBaseUpdate: true,
+          baseOverride: stage1Path,
         });
       }
 
       const pullRes = await applySharedSourceIntoLive(paths, remoteStagePath, {
         dryRun: false,
-        updateSharedSha: false,
         skipFastExit: true,
+        skipBaseUpdate: true,
+        baseOverride: stage1Path,
       });
 
       syncPush({ dbPath: paths.livePath, forceBypassDivergence: true });
-
-      // Record sha256 of the newly published shared.db so the next hook pull fast-exits.
-      const publishedSha = sha256File(paths.sharedPath);
-      const live = new KnowledgeDB(paths.livePath);
-      try {
-        live.runInTransaction(() => {
-          live.setMetaValue(SYNC_SHA_META_KEY, publishedSha);
-        });
-      } finally {
-        live.close();
-      }
 
       return {
         action: "conflict_resolved",
@@ -720,6 +728,7 @@ export async function syncPull(options: SyncPullOptions): Promise<SyncPullResult
         gitRelativeSharedPath: relShared,
       };
     } finally {
+      if (stage1Path) bestEffortUnlink(stage1Path);
       bestEffortUnlink(stage2Path);
       bestEffortUnlink(stage3Path);
     }
@@ -729,11 +738,12 @@ export async function syncPull(options: SyncPullOptions): Promise<SyncPullResult
     return { action: "not_configured" };
   }
 
+  const sharedSha = sha256File(paths.sharedPath);
   return await withTempReadCopyAsync(paths.sharedPath, paths.dir, (sharedCopy) =>
     applySharedSourceIntoLive(paths, sharedCopy, {
       dryRun: options.dryRun,
-      updateSharedSha: true,
       skipFastExit: false,
+      sharedShaOverride: sharedSha,
     }),
   );
 }
@@ -798,6 +808,8 @@ export function syncPush(options: SyncPushOptions): SyncPushResult {
         }
       }
       snap.pragma("journal_mode = DELETE");
+      // Plan 44 (P3-1): reclaim freed pages after stripping timeline/usage.
+      snap.exec("VACUUM;");
     } finally {
       snap.close();
     }
@@ -813,9 +825,10 @@ export function syncPush(options: SyncPushOptions): SyncPushResult {
         throw err;
       }
     }
+    const publishedSha = sha256File(paths.sharedPath);
     // Copy via temp file so libsql never retains a Windows handle on shared.db itself.
     withTempReadCopy(paths.sharedPath, paths.dir, (sharedCopy) => {
-      updateBaseFrom(paths.basePath, sharedCopy);
+      updateBaseFrom(paths.basePath, sharedCopy, publishedSha);
     });
 
     return {
@@ -875,10 +888,12 @@ export function syncStatus(dbPath: string, repoPath?: string): SyncStatusReport 
     localVsBase = diffNodesSummary(paths.livePath, paths.basePath);
   }
   if (exists.shared && exists.base) {
-    sharedVsBase = diffNodesSummary(paths.sharedPath, paths.basePath);
-  }
-  if (exists.live && exists.base && exists.shared) {
-    hardDeletedInShared = findHardDeletedInShared(paths.livePath, paths.basePath, paths.sharedPath);
+    withTempReadCopy(paths.sharedPath, paths.dir, (sharedCopy) => {
+      sharedVsBase = diffNodesSummary(sharedCopy, paths.basePath);
+      if (exists.live) {
+        hardDeletedInShared = findHardDeletedInShared(paths.livePath, paths.basePath, sharedCopy);
+      }
+    });
   }
 
   let unresolvedConflicts = 0;
@@ -886,10 +901,21 @@ export function syncStatus(dbPath: string, repoPath?: string): SyncStatusReport 
     const db = new Database(paths.livePath, { readonly: true, fileMustExist: true });
     try {
       db.pragma("busy_timeout = 5000");
-      const row = db
-        .prepare("SELECT COUNT(DISTINCT merge_group) AS n FROM nodes WHERE merge_group IS NOT NULL")
-        .get() as { n: number } | undefined;
-      unresolvedConflicts = row?.n ?? 0;
+      const groups = new Set<string>();
+      const nodeRows = db
+        .prepare("SELECT DISTINCT merge_group FROM nodes WHERE needs_merge = 1 AND merge_group IS NOT NULL")
+        .all() as Array<{ merge_group: string }>;
+      for (const r of nodeRows) groups.add(r.merge_group);
+      const hasMc = db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'merge_conflicts'")
+        .get();
+      if (hasMc) {
+        const mcRows = db
+          .prepare("SELECT DISTINCT merge_group FROM merge_conflicts WHERE state = 'unresolved' AND merge_group IS NOT NULL")
+          .all() as Array<{ merge_group: string }>;
+        for (const r of mcRows) groups.add(r.merge_group);
+      }
+      unresolvedConflicts = groups.size;
     } catch {
       unresolvedConflicts = 0;
     } finally {

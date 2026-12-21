@@ -609,4 +609,94 @@ describe("MergeEngine 3-way (--base, Plan 44 S1)", () => {
     expect(combined).toContain("1 resolved by base");
     expect(combined).toContain("0 conflicts");
   });
+
+  it("15. P1-1: unilateral remote updates to workflow tables and support_baselines resolve cleanly with --base", () => {
+    const base = createDb("wf-base.db");
+    insertNode(base.db, "dec", { kind: "decision", summary: "Decision v1" });
+    insertNode(base.db, "sup", { kind: "feature", summary: "Support v1" });
+    insertNode(base.db, "n2", { kind: "feature", summary: "Other node" });
+    const edgeId = base.db.insertEdge({
+      from_id: "dec",
+      to_id: "sup",
+      relation: "informed_by",
+      description: "backs decision",
+    });
+    base.db.upsertSupportBaseline({
+      decision_id: "dec",
+      support_id: "sup",
+      edge_key: String(edgeId),
+      claim_digest: "claim-v1",
+      status_digest: "status-v1",
+      edge_digest: "edge-v1",
+      format_version: 2,
+      confirmed_at: "2026-01-01T00:00:00Z",
+      confirmed_by: "agent",
+      superseded_at: null,
+      artifacts_digest: "art-v1",
+      decision_claim_digest: "dec-v1",
+    });
+    base.db.execSqlRun("INSERT INTO slots (project, role, node_id, updated_at) VALUES ('p', 'handoff', 'sup', '2026-01-01')");
+    base.db.execSqlRun("INSERT INTO trails (id, name, summary, stale, created_at, updated_at) VALUES ('t1', 'Trail', 'why', 0, '2026-01-01', '2026-01-01')");
+    base.db.execSqlRun("INSERT INTO trail_members (trail_id, position, node_id, fingerprint) VALUES ('t1', 0, 'sup', 'fp-v1')");
+    base.db.execSqlRun(
+      "INSERT INTO node_artifacts (node_id, kind, ref, digest, prev_digest, size_bytes, checked_at, changed_at, checked_by, repo_path) VALUES ('sup', 'file', 'src/a.ts', 'sha-v1', NULL, 10, '2026-01-01', NULL, 'agent', '/repo')",
+    );
+    base.db.execSqlRun("CREATE TABLE IF NOT EXISTS aliases (old_id TEXT PRIMARY KEY, new_id TEXT NOT NULL, renamed_at TEXT NOT NULL DEFAULT (datetime('now')))");
+    base.db.execSqlRun("CREATE TABLE IF NOT EXISTS digest_sources (digest_id TEXT PRIMARY KEY, sources TEXT NOT NULL, format_version INTEGER NOT NULL DEFAULT 1)");
+    base.db.execSqlRun("INSERT INTO aliases (old_id, new_id, renamed_at) VALUES ('old-sup', 'sup', '2026-01-01')");
+    base.db.execSqlRun("INSERT INTO digest_sources (digest_id, sources, format_version) VALUES ('dec', '[{\"node_id\":\"sup\"}]', 1)");
+    base.db.close();
+
+    const leftPath = copyDb(base.filePath, "wf-left.db");
+    const rightPath = copyDb(base.filePath, "wf-right.db");
+
+    // Remote (right) updates every workflow table and reconfirms support_baselines
+    const right = new KnowledgeDB(rightPath);
+    right.upsertSupportBaseline({
+      decision_id: "dec",
+      support_id: "sup",
+      edge_key: String(edgeId),
+      claim_digest: "claim-v2",
+      status_digest: "status-v1",
+      edge_digest: "edge-v1",
+      format_version: 2,
+      confirmed_at: "2026-02-01T00:00:00Z",
+      confirmed_by: "agent",
+      superseded_at: null,
+      artifacts_digest: "art-v2",
+      decision_claim_digest: "dec-v1",
+    });
+    right.execSqlRun("UPDATE slots SET node_id = 'n2', updated_at = '2026-02-01' WHERE project = 'p' AND role = 'handoff'");
+    right.execSqlRun("UPDATE trails SET stale = 1, updated_at = '2026-02-01' WHERE id = 't1'");
+    right.execSqlRun("UPDATE trail_members SET fingerprint = 'fp-v2' WHERE trail_id = 't1' AND position = 0");
+    right.execSqlRun("UPDATE node_artifacts SET digest = 'sha-v2', checked_at = '2026-02-01' WHERE node_id = 'sup' AND kind = 'file' AND ref = 'src/a.ts'");
+    right.execSqlRun("UPDATE aliases SET new_id = 'n2', renamed_at = '2026-02-01' WHERE old_id = 'old-sup'");
+    right.execSqlRun("UPDATE digest_sources SET sources = '[{\"node_id\":\"n2\"}]' WHERE digest_id = 'dec'");
+    right.close();
+
+    const outPath = dbPath("wf-out.db");
+    const res = new MergeEngine().merge(leftPath, rightPath, outPath, { base: base.filePath });
+    expect(res.conceptConflicts).toBe(0);
+
+    const out = new KnowledgeDB(outPath, { readonly: true });
+    try {
+      const slot = out.execSqlFirst("SELECT node_id FROM slots WHERE project = 'p' AND role = 'handoff'") as { node_id: string };
+      expect(slot.node_id).toBe("n2");
+      const trail = out.execSqlFirst("SELECT stale FROM trails WHERE id = 't1'") as { stale: number };
+      expect(trail.stale).toBe(1);
+      const member = out.execSqlFirst("SELECT fingerprint FROM trail_members WHERE trail_id = 't1' AND position = 0") as { fingerprint: string };
+      expect(member.fingerprint).toBe("fp-v2");
+      const art = out.execSqlFirst("SELECT digest FROM node_artifacts WHERE node_id = 'sup'") as { digest: string };
+      expect(art.digest).toBe("sha-v2");
+      const alias = out.execSqlFirst("SELECT new_id FROM aliases WHERE old_id = 'old-sup'") as { new_id: string };
+      expect(alias.new_id).toBe("n2");
+      const ds = out.execSqlFirst("SELECT sources FROM digest_sources WHERE digest_id = 'dec'") as { sources: string };
+      expect(ds.sources).toBe('[{"node_id":"n2"}]');
+      const bl = out.execSqlFirst("SELECT claim_digest, artifacts_digest FROM support_baselines WHERE decision_id = 'dec' AND support_id = 'sup'") as { claim_digest: string; artifacts_digest: string };
+      expect(bl.claim_digest).toBe("claim-v2");
+      expect(bl.artifacts_digest).toBe("art-v2");
+    } finally {
+      out.close();
+    }
+  });
 });

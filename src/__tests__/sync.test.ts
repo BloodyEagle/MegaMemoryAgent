@@ -455,4 +455,137 @@ describe("sync pull/push/status (Plan 44 S3)", () => {
     expect(map.get("existing")).toBe("writer-uncommitted-then-committed");
     expect(map.has("incoming")).toBe(false);
   }, 60_000);
+
+  it("13. P0-1: --resolve-conflict uses git stage :1: ancestor — preserves local edits and detects true conflicts", async () => {
+    // Subcase A: B edits existing node X while A adds Z (leaving X unchanged) -> B's edit X="vB" must survive!
+    {
+      const { cloneA, cloneB } = createTwoClones();
+      const dbA = path.join(cloneA, ".megamemory", "knowledge.db");
+      const dbB = path.join(cloneB, ".megamemory", "knowledge.db");
+
+      insertNode(dbA, "x", "Node X", "v0");
+      syncPush({ dbPath: dbA });
+      git(cloneA, ["add", "-f", ".megamemory/shared.db"]);
+      git(cloneA, ["commit", "-m", "base"]);
+      git(cloneA, ["push"]);
+
+      git(cloneB, ["pull"]);
+      await syncPull({ dbPath: dbB });
+
+      // A adds Z without touching X
+      insertNode(dbA, "z", "Node Z", "fromA");
+      syncPush({ dbPath: dbA });
+      git(cloneA, ["add", "-f", ".megamemory/shared.db"]);
+      git(cloneA, ["commit", "-m", "A adds Z"]);
+      git(cloneA, ["push"]);
+
+      // B edits X -> "vB" and pushes to shared.db
+      updateNodeSummary(dbB, "x", "vB");
+      syncPush({ dbPath: dbB });
+      git(cloneB, ["add", "-f", ".megamemory/shared.db"]);
+      git(cloneB, ["commit", "-m", "B edits X"]);
+
+      const pullRes = git(cloneB, ["pull", "--no-rebase"], true);
+      expect(pullRes.status).not.toBe(0);
+
+      const resolved = await syncPull({ dbPath: dbB, repoPath: cloneB, resolveConflict: true });
+      expect(resolved.action).toBe("conflict_resolved");
+      expect(resolved.merge?.conceptConflicts).toBe(0);
+
+      const mapB = readNodeSummaries(dbB);
+      expect(mapB.get("x")).toBe("vB");
+      expect(mapB.get("z")).toBe("fromA");
+    }
+
+    // Subcase B: Both A and B edit X differently -> must create a real conflict group (I6)
+    {
+      const { cloneA, cloneB } = createTwoClones();
+      const dbA = path.join(cloneA, ".megamemory", "knowledge.db");
+      const dbB = path.join(cloneB, ".megamemory", "knowledge.db");
+
+      insertNode(dbA, "x", "Node X", "v0");
+      syncPush({ dbPath: dbA });
+      git(cloneA, ["add", "-f", ".megamemory/shared.db"]);
+      git(cloneA, ["commit", "-m", "base"]);
+      git(cloneA, ["push"]);
+
+      git(cloneB, ["pull"]);
+      await syncPull({ dbPath: dbB });
+
+      updateNodeSummary(dbA, "x", "vA");
+      syncPush({ dbPath: dbA });
+      git(cloneA, ["add", "-f", ".megamemory/shared.db"]);
+      git(cloneA, ["commit", "-m", "A edits X"]);
+      git(cloneA, ["push"]);
+
+      updateNodeSummary(dbB, "x", "vB");
+      syncPush({ dbPath: dbB });
+      git(cloneB, ["add", "-f", ".megamemory/shared.db"]);
+      git(cloneB, ["commit", "-m", "B edits X"]);
+
+      const pullRes = git(cloneB, ["pull", "--rebase"], true);
+      expect(pullRes.status).not.toBe(0);
+
+      const resolved = await syncPull({ dbPath: dbB, repoPath: cloneB, resolveConflict: true });
+      expect(resolved.action).toBe("conflict_resolved");
+      expect(resolved.merge?.conceptConflicts).toBe(1);
+    }
+  });
+
+  it("14. P0-2 & I5: sync pull preserves local embedding_generation/nodes_vec and never writes to live.meta", async () => {
+    const dir = makeTempDir("mm-sync-vec-i5-");
+    const livePath = path.join(dir, ".megamemory", "knowledge.db");
+    const paths = resolveSyncPaths(livePath);
+
+    // Seed live DB with a vector-indexed node
+    fs.mkdirSync(paths.dir, { recursive: true });
+    const live = new KnowledgeDB(livePath);
+    const gen = live.beginVectorGeneration({
+      model: "test-model",
+      profile: JSON.stringify({ model: "test-model", dim: 4 }),
+      dim: 4,
+    });
+    live.insertNode({
+      id: "local-vec",
+      name: "Local Vec",
+      kind: "feature",
+      summary: "indexed locally",
+      why: "test",
+      file_refs: null,
+      parent_id: null,
+      created_by_task: null,
+      embedding: null,
+    });
+    const vecBuf = Buffer.from(new Float32Array([1, 0, 0, 0]).buffer);
+    live.publishNodeEmbedding(
+      { ...gen, id: "local-vec", name: "Local Vec", kind: "feature", summary: "indexed locally" },
+      vecBuf,
+    );
+    const metaBefore = live.execSqlAll("SELECT key, value FROM meta ORDER BY key");
+    live.close();
+
+    // Push initial state to establish base.db, then create a remote shared.db with one new node
+    syncPush({ dbPath: livePath });
+    const remotePath = path.join(dir, "remote.db");
+    const remoteSnap = path.join(dir, "remote-snap.db");
+    snapshotDb(paths.sharedPath, remotePath);
+    insertNode(remotePath, "remote-new", "Remote New", "added remotely");
+    snapshotDb(remotePath, remoteSnap);
+    fs.copyFileSync(remoteSnap, paths.sharedPath);
+
+    const res = await syncPull({ dbPath: livePath });
+    expect(res.action).toBe("applied");
+
+    const liveAfter = new KnowledgeDB(livePath, { readonly: true });
+    try {
+      const node = liveAfter.getNode("local-vec");
+      expect(node?.embedding_generation).toBe(gen.generation);
+      const topK = liveAfter.vectorTopK(JSON.stringify([1, 0, 0, 0]), 5);
+      expect(topK?.some((r) => r.id === "local-vec")).toBe(true);
+      const metaAfter = liveAfter.execSqlAll("SELECT key, value FROM meta ORDER BY key");
+      expect(metaAfter).toEqual(metaBefore);
+    } finally {
+      liveAfter.close();
+    }
+  });
 });

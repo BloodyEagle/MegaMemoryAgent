@@ -562,22 +562,29 @@ export class MergeEngine {
 
               if (winnerVariants.length === 1 && !hasMergeSuffix(winnerVariants[0].id)) {
                 const winnerRow = winnerVariants[0];
-                for (const lr of loserVariants) {
-                  idRemapping.set(`${loserSide}:${lr.id}`, winnerRow.id);
+                const loserHasLive = loserVariants.some((r) => r.removed_at === null);
+                if (winnerRow.removed_at !== null && loserHasLive && hasLiveInformedBySupporter(id)) {
+                  // Plan 44 (I8 / P1-3): do not silently apply a tombstone over a live node
+                  // that still has live informed_by supporters; fall through to conflict group.
+                  result.protectedTombstones = (result.protectedTombstones ?? 0) + 1;
+                } else {
+                  for (const lr of loserVariants) {
+                    idRemapping.set(`${loserSide}:${lr.id}`, winnerRow.id);
+                  }
+                  idRemapping.set(`${loserSide}:${id}`, winnerRow.id);
+                  decisions.set(id, {
+                    kind: "resolved",
+                    row: winnerRow,
+                    side: winnerSide,
+                    finalId: winnerRow.id,
+                    loserVariantIds: loserVariants.map((r) => r.id),
+                    loserSide,
+                  });
+                  result.resolvedByBase = (result.resolvedByBase ?? 0) + 1;
+                  if (winnerRow.removed_at) result.removedClean++;
+                  else result.clean++;
+                  continue;
                 }
-                idRemapping.set(`${loserSide}:${id}`, winnerRow.id);
-                decisions.set(id, {
-                  kind: "resolved",
-                  row: winnerRow,
-                  side: winnerSide,
-                  finalId: winnerRow.id,
-                  loserVariantIds: loserVariants.map((r) => r.id),
-                  loserSide,
-                });
-                result.resolvedByBase = (result.resolvedByBase ?? 0) + 1;
-                if (winnerRow.removed_at) result.removedClean++;
-                else result.clean++;
-                continue;
               } else if (winnerVariants.length > 0) {
                 const winnerIds = new Set(winnerVariants.map((r) => r.id));
                 const existingGroup = winnerVariants.find(
@@ -765,18 +772,38 @@ export class MergeEngine {
       );
     };
 
+    // Plan 44 (P0-2): preserve embedding_generation for left nodes (same DB) so
+    // in-place apply does not wipe local vectors or trigger mass FTS reindexing;
+    // for right nodes, only adopt left's active generation when embed_model and
+    // embed_profile match, otherwise leave null so catch-up reembed handles them.
+    const leftEmbedModel = leftDb.getMetaValue("embed_model");
+    const leftEmbedProfile = leftDb.getMetaValue("embed_profile");
+    const rightEmbedModel = rightDb.getMetaValue("embed_model");
+    const rightEmbedProfile = rightDb.getMetaValue("embed_profile");
+    const leftActiveGen = leftDb.getVectorGeneration()?.generation ?? null;
+    const rightModelCompatible =
+      leftEmbedModel !== null &&
+      leftEmbedModel === rightEmbedModel &&
+      leftEmbedProfile === rightEmbedProfile &&
+      leftActiveGen !== null;
+
+    const resolveEmbeddingGeneration = (row: NodeRow, side: "left" | "right"): number | null => {
+      if (side === "left") return row.embedding_generation ?? null;
+      return row.embedding_generation != null && rightModelCompatible ? leftActiveGen : null;
+    };
+
     const insertedNodeIds = new Set<string>();
-    const insertPlanned = (row: NodeRow): void => {
+    const insertPlanned = (row: NodeRow, side: "left" | "right"): void => {
       if (insertedNodeIds.has(row.id)) return;
-      this.insertNodeAsIs(outputDb, row);
+      this.insertNodeAsIs(outputDb, row, resolveEmbeddingGeneration(row, side));
       insertedNodeIds.add(row.id);
     };
 
     for (const [id, d] of decisions) {
       if (d.kind === "only") {
-        insertPlanned({ ...d.row, id: d.finalId, parent_id: remapParent(d.row.parent_id, d.side) });
+        insertPlanned({ ...d.row, id: d.finalId, parent_id: remapParent(d.row.parent_id, d.side) }, d.side);
       } else if (d.kind === "identical" || d.kind === "resolved") {
-        insertPlanned({ ...d.row, id: d.finalId, parent_id: remapParent(d.row.parent_id, d.side) });
+        insertPlanned({ ...d.row, id: d.finalId, parent_id: remapParent(d.row.parent_id, d.side) }, d.side);
       } else if (d.kind === "conflict") {
         this.insertConflictNode(
           outputDb,
@@ -784,7 +811,8 @@ export class MergeEngine {
           `${id}${MERGE_SUFFIX_LEFT}`,
           d.mergeGroup,
           leftLabel,
-          now
+          now,
+          resolveEmbeddingGeneration(d.left, "left")
         );
         insertedNodeIds.add(`${id}${MERGE_SUFFIX_LEFT}`);
         this.insertConflictNode(
@@ -793,12 +821,13 @@ export class MergeEngine {
           `${id}${MERGE_SUFFIX_RIGHT}`,
           d.mergeGroup,
           rightLabel,
-          now
+          now,
+          resolveEmbeddingGeneration(d.right, "right")
         );
         insertedNodeIds.add(`${id}${MERGE_SUFFIX_RIGHT}`);
       } else {
         for (const { row, side, finalId } of d.rows) {
-          insertPlanned({ ...row, id: finalId, parent_id: remapParent(row.parent_id, side) });
+          insertPlanned({ ...row, id: finalId, parent_id: remapParent(row.parent_id, side) }, side);
         }
       }
     }
@@ -1110,14 +1139,16 @@ export class MergeEngine {
       outputDb,
       "left",
       idRemapping,
-      edgeIdRemapping
+      edgeIdRemapping,
+      baseDb
     );
     const carriedRight = this.carrySupportBaselines(
       rightDb,
       outputDb,
       "right",
       idRemapping,
-      edgeIdRemapping
+      edgeIdRemapping,
+      baseDb
     );
     if (carriedLeft + carriedRight > 0) {
       result.baselinesCarried = carriedLeft + carriedRight;
@@ -1129,8 +1160,8 @@ export class MergeEngine {
     // заполняет только отсутствующее; расхождение содержимого — в отчёт
     // (workflowConflicts), молчаливого удаления нет. Телеметрия
     // (timeline/usage) не переносится: журнал операций не знание.
-    const workflowLeft = this.carryWorkflowTables(leftDb, outputDb, "left", idRemapping);
-    const workflowRight = this.carryWorkflowTables(rightDb, outputDb, "right", idRemapping);
+    const workflowLeft = this.carryWorkflowTables(leftDb, outputDb, "left", idRemapping, baseDb);
+    const workflowRight = this.carryWorkflowTables(rightDb, outputDb, "right", idRemapping, baseDb);
     if (workflowLeft.carried + workflowRight.carried > 0) {
       result.workflowCarried = workflowLeft.carried + workflowRight.carried;
     }
@@ -1219,7 +1250,7 @@ export class MergeEngine {
     }
   }
 
-  private insertNodeAsIs(db: KnowledgeDB, node: NodeRow): void {
+  private insertNodeAsIs(db: KnowledgeDB, node: NodeRow, embeddingGeneration: number | null = null): void {
     db.insertNodeRaw({
       id: node.id,
       name: node.name,
@@ -1234,6 +1265,7 @@ export class MergeEngine {
       removed_at: node.removed_at,
       removed_reason: node.removed_reason,
       embedding: toBuffer(node.embedding),
+      embedding_generation: embeddingGeneration,
       merge_group: node.merge_group,
       needs_merge: node.needs_merge,
       source_branch: node.source_branch,
@@ -1269,7 +1301,8 @@ export class MergeEngine {
     suffixedId: string,
     mergeGroup: string,
     sourceLabel: string,
-    timestamp: string
+    timestamp: string,
+    embeddingGeneration: number | null = null
   ): void {
     db.insertNodeRaw({
       id: suffixedId,
@@ -1285,6 +1318,7 @@ export class MergeEngine {
       removed_at: node.removed_at,
       removed_reason: node.removed_reason,
       embedding: toBuffer(node.embedding),
+      embedding_generation: embeddingGeneration,
       merge_group: mergeGroup,
       needs_merge: 1,
       source_branch: sourceLabel,
@@ -1330,13 +1364,14 @@ export class MergeEngine {
     sourceDb: KnowledgeDB,
     outputDb: KnowledgeDB,
     side: "left" | "right",
-    idRemapping: Map<string, string>
+    idRemapping: Map<string, string>,
+    baseDb?: KnowledgeDB
   ): { carried: number; conflicts: number } {
     let carried = 0;
     let conflicts = 0;
 
-    const hasTable = (name: string): boolean =>
-      sourceDb.execSqlFirst(
+    const hasTable = (name: string, db: KnowledgeDB = sourceDb): boolean =>
+      db.execSqlFirst(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?",
         name
       ) !== undefined;
@@ -1350,6 +1385,7 @@ export class MergeEngine {
 
     // Слоты: (project, role) → node_id.
     if (hasTable("slots")) {
+      const baseHasSlots = baseDb ? hasTable("slots", baseDb) : false;
       const rows = sourceDb.execSqlAll(
         "SELECT project, role, node_id, updated_at FROM slots"
       ) as Array<{ project: string; role: string; node_id: string; updated_at: string }>;
@@ -1361,7 +1397,32 @@ export class MergeEngine {
           row.role
         ) as { node_id: string } | undefined;
         if (existing) {
-          if (existing.node_id !== nodeId) throw new Error(`Merge rejected: conflicting slot "${row.project}/${row.role}".`);
+          if (existing.node_id !== nodeId) {
+            if (baseDb && baseHasSlots && side === "right") {
+              const baseRow = baseDb.execSqlFirst(
+                "SELECT node_id FROM slots WHERE project = ? AND role = ?",
+                row.project,
+                row.role
+              ) as { node_id: string } | undefined;
+              if (baseRow) {
+                const leftEqBase = stripMergeSuffix(existing.node_id) === stripMergeSuffix(baseRow.node_id);
+                const rightEqBase = stripMergeSuffix(nodeId) === stripMergeSuffix(baseRow.node_id);
+                if (leftEqBase && !rightEqBase) {
+                  outputDb.execSqlRun(
+                    "UPDATE slots SET node_id = ?, updated_at = ? WHERE project = ? AND role = ?",
+                    nodeId,
+                    row.updated_at,
+                    row.project,
+                    row.role
+                  );
+                  carried++;
+                  continue;
+                }
+                if (rightEqBase && !leftEqBase) continue;
+              }
+            }
+            throw new Error(`Merge rejected: conflicting slot "${row.project}/${row.role}".`);
+          }
           continue;
         }
         outputDb.execSqlRun(
@@ -1377,6 +1438,7 @@ export class MergeEngine {
 
     // Цепочки и участники: отпечатки остаются как сохранены.
     if (hasTable("trails")) {
+      const baseHasTrails = baseDb ? hasTable("trails", baseDb) : false;
       const trails = sourceDb.execSqlAll(
         "SELECT id, name, summary, stale, created_at, updated_at FROM trails"
       ) as Array<{
@@ -1390,6 +1452,29 @@ export class MergeEngine {
         ) as { name: string; summary: string; stale: number } | undefined;
         if (existing) {
           if (existing.name !== t.name || existing.summary !== t.summary || existing.stale !== t.stale) {
+            if (baseDb && baseHasTrails && side === "right") {
+              const baseRow = baseDb.execSqlFirst(
+                "SELECT name, summary, stale FROM trails WHERE id = ?",
+                t.id
+              ) as { name: string; summary: string; stale: number } | undefined;
+              if (baseRow) {
+                const leftEqBase = existing.name === baseRow.name && existing.summary === baseRow.summary && existing.stale === baseRow.stale;
+                const rightEqBase = t.name === baseRow.name && t.summary === baseRow.summary && t.stale === baseRow.stale;
+                if (leftEqBase && !rightEqBase) {
+                  outputDb.execSqlRun(
+                    "UPDATE trails SET name = ?, summary = ?, stale = ?, updated_at = ? WHERE id = ?",
+                    t.name,
+                    t.summary,
+                    t.stale,
+                    t.updated_at,
+                    t.id
+                  );
+                  carried++;
+                  continue;
+                }
+                if (rightEqBase && !leftEqBase) continue;
+              }
+            }
             throw new Error(`Merge rejected: conflicting reasoning trail "${t.id}".`);
           }
           continue;
@@ -1407,6 +1492,7 @@ export class MergeEngine {
       }
     }
     if (hasTable("trail_members")) {
+      const baseHasMembers = baseDb ? hasTable("trail_members", baseDb) : false;
       const members = sourceDb.execSqlAll(
         "SELECT trail_id, position, node_id, fingerprint FROM trail_members"
       ) as Array<{ trail_id: string; position: number; node_id: string; fingerprint: string }>;
@@ -1418,7 +1504,32 @@ export class MergeEngine {
           m.position
         ) as { node_id: string; fingerprint: string } | undefined;
         if (existing) {
-          if (existing.node_id !== nodeId || existing.fingerprint !== m.fingerprint) throw new Error(`Merge rejected: conflicting member of trail "${m.trail_id}".`);
+          if (existing.node_id !== nodeId || existing.fingerprint !== m.fingerprint) {
+            if (baseDb && baseHasMembers && side === "right") {
+              const baseRow = baseDb.execSqlFirst(
+                "SELECT node_id, fingerprint FROM trail_members WHERE trail_id = ? AND position = ?",
+                m.trail_id,
+                m.position
+              ) as { node_id: string; fingerprint: string } | undefined;
+              if (baseRow) {
+                const leftEqBase = stripMergeSuffix(existing.node_id) === stripMergeSuffix(baseRow.node_id) && existing.fingerprint === baseRow.fingerprint;
+                const rightEqBase = stripMergeSuffix(nodeId) === stripMergeSuffix(baseRow.node_id) && m.fingerprint === baseRow.fingerprint;
+                if (leftEqBase && !rightEqBase) {
+                  outputDb.execSqlRun(
+                    "UPDATE trail_members SET node_id = ?, fingerprint = ? WHERE trail_id = ? AND position = ?",
+                    nodeId,
+                    m.fingerprint,
+                    m.trail_id,
+                    m.position
+                  );
+                  carried++;
+                  continue;
+                }
+                if (rightEqBase && !leftEqBase) continue;
+              }
+            }
+            throw new Error(`Merge rejected: conflicting member of trail "${m.trail_id}".`);
+          }
           continue;
         }
         outputDb.execSqlRun(
@@ -1434,6 +1545,8 @@ export class MergeEngine {
 
     // Артефакты: наблюдения внешних источников едут со своей нодой.
     if (hasTable("node_artifacts")) {
+      const baseHasArtifacts = baseDb ? hasTable("node_artifacts", baseDb) : false;
+      const artifactCols = ["digest", "prev_digest", "size_bytes", "checked_at", "changed_at", "checked_by", "repo_path"] as const;
       const rows = sourceDb.execSqlAll("SELECT * FROM node_artifacts") as Array<Record<string, unknown>>;
       for (const row of rows) {
         const nodeId = resolveNodeId(String(row.node_id));
@@ -1445,7 +1558,38 @@ export class MergeEngine {
         );
         if (existing) {
           const payload = existing as Record<string, unknown>;
-          if (["digest", "prev_digest", "size_bytes", "checked_at", "changed_at", "checked_by", "repo_path"].some(column => (row[column] ?? null) !== (payload[column] ?? null))) {
+          if (artifactCols.some(column => (row[column] ?? null) !== (payload[column] ?? null))) {
+            if (baseDb && baseHasArtifacts && side === "right") {
+              const baseRow = baseDb.execSqlFirst(
+                "SELECT * FROM node_artifacts WHERE node_id = ? AND kind = ? AND ref = ?",
+                stripMergeSuffix(nodeId),
+                String(row.kind),
+                String(row.ref)
+              ) as Record<string, unknown> | undefined;
+              if (baseRow) {
+                const leftEqBase = artifactCols.every(column => (payload[column] ?? null) === (baseRow[column] ?? null));
+                const rightEqBase = artifactCols.every(column => (row[column] ?? null) === (baseRow[column] ?? null));
+                if (leftEqBase && !rightEqBase) {
+                  outputDb.execSqlRun(
+                    `UPDATE node_artifacts SET digest = ?, prev_digest = ?, size_bytes = ?, checked_at = ?, changed_at = ?, checked_by = ?, repo_path = ?
+                     WHERE node_id = ? AND kind = ? AND ref = ?`,
+                    row.digest ?? null,
+                    row.prev_digest ?? null,
+                    row.size_bytes ?? null,
+                    row.checked_at ?? null,
+                    row.changed_at ?? null,
+                    row.checked_by ?? null,
+                    row.repo_path ?? null,
+                    nodeId,
+                    row.kind ?? null,
+                    row.ref ?? null
+                  );
+                  carried++;
+                  continue;
+                }
+                if (rightEqBase && !leftEqBase) continue;
+              }
+            }
             throw new Error(`Merge rejected: conflicting artifact observation for "${nodeId}".`);
           }
           continue;
@@ -1527,6 +1671,7 @@ export class MergeEngine {
 
     // Алиасы: новый id перемапливается, старый остаётся разрешимым.
     if (hasTable("aliases")) {
+      const baseHasAliases = baseDb ? hasTable("aliases", baseDb) : false;
       const rows = sourceDb.execSqlAll(
         "SELECT old_id, new_id, renamed_at FROM aliases"
       ) as Array<{ old_id: string; new_id: string; renamed_at: string }>;
@@ -1537,7 +1682,30 @@ export class MergeEngine {
           row.old_id
         ) as { new_id: string } | undefined;
         if (existing) {
-          if (existing.new_id !== newId) throw new Error(`Merge rejected: conflicting alias "${row.old_id}".`);
+          if (existing.new_id !== newId) {
+            if (baseDb && baseHasAliases && side === "right") {
+              const baseRow = baseDb.execSqlFirst(
+                "SELECT new_id FROM aliases WHERE old_id = ?",
+                row.old_id
+              ) as { new_id: string } | undefined;
+              if (baseRow) {
+                const leftEqBase = stripMergeSuffix(existing.new_id) === stripMergeSuffix(baseRow.new_id);
+                const rightEqBase = stripMergeSuffix(newId) === stripMergeSuffix(baseRow.new_id);
+                if (leftEqBase && !rightEqBase) {
+                  outputDb.execSqlRun(
+                    "UPDATE aliases SET new_id = ?, renamed_at = ? WHERE old_id = ?",
+                    newId,
+                    row.renamed_at,
+                    row.old_id
+                  );
+                  carried++;
+                  continue;
+                }
+                if (rightEqBase && !leftEqBase) continue;
+              }
+            }
+            throw new Error(`Merge rejected: conflicting alias "${row.old_id}".`);
+          }
           continue;
         }
         outputDb.execSqlRun(
@@ -1551,6 +1719,7 @@ export class MergeEngine {
     }
 
     if (hasTable("digest_sources")) {
+      const baseHasDigestSources = baseDb ? hasTable("digest_sources", baseDb) : false;
       // Pre-versioned tables contain legacy arrays. Versioned records keep
       // their envelope and builder settings; only node identities are remapped.
       const hasFormatVersion = (sourceDb.pragma("table_info(digest_sources)") as Array<{ name: string }>).some(column => column.name === "format_version");
@@ -1582,7 +1751,31 @@ export class MergeEngine {
         for (const source of sources) source.node_id = resolveNodeId(source.node_id);
         const payload = JSON.stringify(parsed);
         const existing = outputDb.execSqlFirst("SELECT sources, format_version FROM digest_sources WHERE digest_id = ?", digestId) as { sources: string; format_version: number } | undefined;
-        if (existing && (existing.sources !== payload || existing.format_version !== row.format_version)) throw new Error(`Merge rejected: conflicting digest sources for "${digestId}".`);
+        if (existing && (existing.sources !== payload || existing.format_version !== row.format_version)) {
+          if (baseDb && baseHasDigestSources && side === "right") {
+            const baseHasFmt = (baseDb.pragma("table_info(digest_sources)") as Array<{ name: string }>).some(c => c.name === "format_version");
+            const baseRow = baseDb.execSqlFirst(
+              `SELECT sources, ${baseHasFmt ? "format_version" : "1 AS format_version"} FROM digest_sources WHERE digest_id = ?`,
+              stripMergeSuffix(digestId)
+            ) as { sources: string; format_version: number } | undefined;
+            if (baseRow) {
+              const leftEqBase = existing.sources === baseRow.sources && existing.format_version === baseRow.format_version;
+              const rightEqBase = payload === baseRow.sources && row.format_version === baseRow.format_version;
+              if (leftEqBase && !rightEqBase) {
+                outputDb.execSqlRun(
+                  "UPDATE digest_sources SET sources = ?, format_version = ? WHERE digest_id = ?",
+                  payload,
+                  row.format_version,
+                  digestId
+                );
+                carried++;
+                continue;
+              }
+              if (rightEqBase && !leftEqBase) continue;
+            }
+          }
+          throw new Error(`Merge rejected: conflicting digest sources for "${digestId}".`);
+        }
         if (!existing) {
           outputDb.execSqlRun("INSERT INTO digest_sources(digest_id,sources,format_version) VALUES (?,?,?)", digestId, payload, row.format_version);
           carried++;
@@ -1628,11 +1821,24 @@ export class MergeEngine {
     outputDb: KnowledgeDB,
     side: "left" | "right",
     idRemapping: Map<string, string>,
-    edgeIdRemapping: Map<string, number>
+    edgeIdRemapping: Map<string, number>,
+    baseDb?: KnowledgeDB
   ): number {
     if (!sourceDb.hasSupportBaselinesTable() || !outputDb.hasSupportBaselinesTable()) {
       return 0;
     }
+    const baseBaselinesByPair = new Map<string, Array<Record<string, unknown>>>();
+    if (baseDb && baseDb.hasSupportBaselinesTable()) {
+      for (const br of baseDb.getAllSupportBaselines()) {
+        const key = `${stripMergeSuffix(br.decision_id)}\0${stripMergeSuffix(br.support_id)}`;
+        const arr = baseBaselinesByPair.get(key) ?? [];
+        arr.push(br as unknown as Record<string, unknown>);
+        baseBaselinesByPair.set(key, arr);
+      }
+    }
+    const semanticCols = ["claim_digest", "status_digest", "edge_digest", "format_version", "superseded_at", "artifacts_digest"] as const;
+    const baselineSemanticEqual = (a: Record<string, unknown>, b: Record<string, unknown>): boolean =>
+      semanticCols.every(column => (a[column] ?? null) === (b[column] ?? null));
     const resolve = (id: string): string | null => {
       const canonical = stripMergeSuffix(id);
       const remapped = idRemapping.get(`${side}:${id}`) ?? idRemapping.get(`${side}:${canonical}`);
@@ -1666,14 +1872,32 @@ export class MergeEngine {
       );
       if (exists) {
         const existing = outputDb.getSupportBaselineRow(decisionId, supportId, edgeKey)!;
+        const existingRec = existing as unknown as Record<string, unknown>;
+        const rowRec = row as unknown as Record<string, unknown>;
         // Only the snapshot's semantic content conflicts. Wall-clock fields
         // are excluded: confirmed_at differs between two honest copies of
         // the same confirmation (identical inputs merged must NOT throw),
         // and confirmed_by is normalized to 'import' on carry anyway.
-        if (["claim_digest", "status_digest", "edge_digest", "format_version", "superseded_at", "artifacts_digest"].some(column => ((existing as unknown as Record<string, unknown>)[column] ?? null) !== ((row as unknown as Record<string, unknown>)[column] ?? null))) {
-          throw new Error(`Merge rejected: conflicting support snapshot for "${decisionId}" and "${supportId}".`);
+        if (!baselineSemanticEqual(existingRec, rowRec)) {
+          if (baseDb && side === "right") {
+            const pairKey = `${stripMergeSuffix(decisionId)}\0${stripMergeSuffix(supportId)}`;
+            const baseRows = baseBaselinesByPair.get(pairKey) ?? [];
+            const leftEqBase = baseRows.some(br => baselineSemanticEqual(existingRec, br));
+            const rightEqBase = baseRows.some(br => baselineSemanticEqual(rowRec, br));
+            if (rightEqBase && !leftEqBase) {
+              continue;
+            }
+            if (leftEqBase && !rightEqBase) {
+              // Fall through to upsertSupportBaseline with right's updated confirmation.
+            } else {
+              throw new Error(`Merge rejected: conflicting support snapshot for "${decisionId}" and "${supportId}".`);
+            }
+          } else {
+            throw new Error(`Merge rejected: conflicting support snapshot for "${decisionId}" and "${supportId}".`);
+          }
+        } else {
+          continue;
         }
-        continue;
       }
       outputDb.upsertSupportBaseline({
         decision_id: decisionId,
