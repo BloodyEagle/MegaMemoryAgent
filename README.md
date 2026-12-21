@@ -871,6 +871,39 @@ only by `task_add`.
 | `megamemory telemetry-report [--file PATH] [--tariff-version VER] [--json]` | Offline aggregate of the local J0 telemetry JSONL (no database, no network): calls/outcomes, latency p50/p95, memory-write categories. Provider tokens and money appear only from actually supplied client usage — otherwise explicit `unavailable` (never zeros); see [docs/telemetry.md](docs/telemetry.md) |
 | `megamemory merge`, `conflicts`, `resolve` | Two-way merge of graphs across branches |
 
+### Merging two databases
+
+`megamemory merge` combines two graph databases into one — for example, bringing
+work back from another branch or machine, or consolidating a backup into a live base:
+
+```bash
+megamemory merge main.db feature.db --into merged.db
+```
+
+- Both inputs are opened read-only and the result is published atomically:
+  without `--into` the output overwrites `file1` via a temp file + rename.
+  A rejected merge publishes nothing.
+- Identical nodes and edges merge silently. Divergent copies are kept as two
+  labeled versions (`--left-label <name>` / `--right-label <name>`, defaults
+  come from the file names) and flagged for resolution.
+- The merge is strictly pairwise: a third divergent version of the same node
+  rejects the whole merge — resolve source conflicts first. Three or more
+  databases: merge sequentially, one pair at a time.
+
+After a merge that reported conflicts:
+
+```bash
+megamemory conflicts                              # list unresolved groups (read-only)
+megamemory resolve <merge_group> --keep left|right|both
+```
+
+`left` is `file1`, `right` is `file2`. `--keep both` keeps both copies as two
+distinct suffixed concepts; `left`/`right` keeps one copy and moves the losing
+copy's edges and workflow state to the survivor. Both commands locate the
+database via `--db <path>` → `MEGAMEMORY_DB_PATH` → `<cwd>/.megamemory/knowledge.db`.
+The same review can be done by an AI agent through the MCP tools
+`list_conflicts` / `resolve_conflict` (the `/merge` workflow).
+
 ### Memory recording warning
 
 On a nonempty base, `megamemory doctor` warns when the last **14 days** contain
