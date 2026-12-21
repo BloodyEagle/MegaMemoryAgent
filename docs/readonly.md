@@ -15,6 +15,8 @@ from a read-only `KnowledgeDB`, and what happens on a schema mismatch.
 | `megamemory expire` without `--apply` | read-only | Validates every ID and prints the replacement expiry. `--apply` opens RW and atomically rechecks, updates the whole batch, and appends one strict timeline entry. |
 | `megamemory migrate --dry-run` (also the default without `--apply`) | source unchanged | Takes a coherent `VACUUM INTO` snapshot, including committed WAL frames; runs the real apply path on the disposable copy; fingerprints source main + `-wal` before/after. |
 | `megamemory repair-ids --dry-run` (also the default without `--apply`) | source unchanged | Uses the same snapshot/fingerprint boundary and plans on the copy. |
+| `megamemory sync status [--repo PATH]` | read-only | Reports paths, git state of `shared.db`, hooks, and divergence; never writes to `meta`, `timeline`, or `usage`. |
+| `megamemory sync pull --dry-run` / `sync push --dry-run` | source unchanged | Prints the planned node/edge/conflict summary without writing to the live database, `base.db`, `shared.db`, or backups (`sync pull --dry-run` rolls back its transaction). |
 | test access below `MEGAMEMORY_FIXTURES_DIR` | read-only only | The test guard rejects an RW `KnowledgeDB` open before a connection is created. |
 
 A snapshot dry-run is not a reusable transaction or a promise about a later
@@ -38,8 +40,15 @@ read-only:
 - `serve` and the MCP server write usage/timeline and run startup hygiene;
 - `migrate --apply`, `repair-ids --apply`, `expire --apply`, `reembed`,
   `resolve`, and other apply/write operations mutate their documented target;
-- `merge` reads its two inputs through read-only connections but publishes a new
-  output (the first input by default), so it is not a non-writing command.
+- `merge` reads its two inputs (and optional `--base` ancestor) through
+  read-only connections but publishes a new output (the first input by
+  default), so it is not a non-writing command;
+- `sync pull` (without `--dry-run`) applies `shared.db` into the live database
+  in one `BEGIN IMMEDIATE` transaction (writing a pre-sync backup and updating
+  `base.db`); `sync push` (without `--dry-run`) writes `shared.db` and
+  `base.db`; `sync init` edits `.gitignore`/`.gitattributes`, installs hooks,
+  and may create the initial `shared.db`; `sync uninstall` removes managed
+  blocks and created hook files (leaving database files untouched).
 
 Commands such as `help`, `--version`, and `guide` do not open a database.
 `install` edits client profiles rather than `knowledge.db`.

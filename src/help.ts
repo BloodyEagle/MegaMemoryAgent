@@ -13,9 +13,10 @@ ${pc.bold("Commands:")}
   ${pc.cyan("(no command)")}    Start the MCP stdio server ${pc.dim("(invoked by your editor; global database/repository options apply)")}
   ${pc.cyan("install")}         Configure integrations ${pc.dim("[--target NAME[,NAME...]]; default: interactive")}
   ${pc.cyan("hooks")}           Manage the local commit-msg memory gate ${pc.dim("install|uninstall|status [--repo PATH]; default: current directory; no database, no network")}
+  ${pc.cyan("sync")}            Sync the live database via tracked shared.db ${pc.dim("init|pull|push|status|uninstall [--repo PATH] [--dry-run] [--quiet] [--resolve-conflict] [--adopt-base]; --db PATH")}
   ${pc.cyan("serve")}           Start the loopback-only web explorer ${pc.dim("[--port PORT] [--host HOST]; --db PATH")}
   ${pc.cyan("stats")}           Show graph statistics ${pc.dim("[--prune] [--funnel] [--health] [--window 7d|30d|all] [--json]; --db PATH")}
-  ${pc.cyan("merge")}           Merge databases ${pc.dim("<FILE1> <FILE2> [--into FILE] [--left-label NAME] [--right-label NAME]")}
+  ${pc.cyan("merge")}           Merge databases ${pc.dim("<FILE1> <FILE2> [--into FILE] [--base FILE] [--left-label NAME] [--right-label NAME]")}
   ${pc.cyan("conflicts")}       List unresolved merge conflicts ${pc.dim("[--json]; --db PATH")}
   ${pc.cyan("resolve")}         Resolve a merge conflict ${pc.dim("<GROUP_ID> --keep left|right|both; --db PATH")}
   ${pc.cyan("repair-ids")}      Fix legacy empty/trailing-slash node ids ${pc.dim("[--dry-run|--apply]; default: dry-run; --db PATH")}
@@ -53,6 +54,7 @@ ${pc.bold("Command options:")}
   ${pc.cyan("--window")} ${pc.dim("SPAN")}  stats --health/--funnel: same window for all requested sections ${pc.dim("(7d | 30d | all; default: 7d)")}
   ${pc.cyan("--json")}          stats --funnel/--health: JSON-only without --prune; conflicts: machine-readable output
   ${pc.cyan("--into")} ${pc.dim("FILE")}     merge output ${pc.dim("(default: overwrite FILE1 via a temporary file)")}
+  ${pc.cyan("--base")} ${pc.dim("FILE")}     merge ancestor database for 3-way resolution ${pc.dim("(read-only)")}
   ${pc.cyan("--left-label")} ${pc.dim("NAME")}  merge source label ${pc.dim("(default: left)")}
   ${pc.cyan("--right-label")} ${pc.dim("NAME")} merge source label ${pc.dim("(default: right)")}
   ${pc.cyan("--keep")} ${pc.dim("SIDE")}     resolve strategy ${pc.dim("(required: left | right | both)")}

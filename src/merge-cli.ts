@@ -47,18 +47,20 @@ export async function runMerge(args: string[]): Promise<void> {
   const positional = getPositionalArgs(args);
 
   if (positional.length < 2) {
-    errorBold("Usage: megamemory merge <file1> <file2> [--into <output>] [--left-label <name>] [--right-label <name>]");
+    errorBold("Usage: megamemory merge <file1> <file2> [--into <output>] [--base <file>] [--left-label <name>] [--right-label <name>]");
     process.exit(1);
   }
 
   const file1 = path.resolve(positional[0]);
   const file2 = path.resolve(positional[1]);
   const into = getFlag(args, "--into");
+  const base = getFlag(args, "--base");
   const leftLabel = getFlag(args, "--left-label");
   const rightLabel = getFlag(args, "--right-label");
 
   // Default output: overwrite file1
   const outputPath = into ? path.resolve(into) : file1;
+  const basePath = base ? path.resolve(base) : undefined;
 
   if (!fs.existsSync(file1)) {
     errorBold(`File not found: ${file1}`);
@@ -66,6 +68,10 @@ export async function runMerge(args: string[]): Promise<void> {
   }
   if (!fs.existsSync(file2)) {
     errorBold(`File not found: ${file2}`);
+    process.exit(1);
+  }
+  if (basePath && !fs.existsSync(basePath)) {
+    errorBold(`File not found: ${basePath}`);
     process.exit(1);
   }
 
@@ -77,7 +83,7 @@ export async function runMerge(args: string[]): Promise<void> {
 
   try {
     const engine = new MergeEngine();
-    const result = engine.merge(file1, file2, actualOutput, { leftLabel, rightLabel });
+    const result = engine.merge(file1, file2, actualOutput, { leftLabel, rightLabel, base: basePath });
 
     if (isOverwrite) {
       fs.renameSync(actualOutput, outputPath);
@@ -87,14 +93,17 @@ export async function runMerge(args: string[]): Promise<void> {
     const conflictDetail = totalConflicts > 0
       ? ` (${result.conceptConflicts} concept${result.conceptConflicts !== 1 ? "s" : ""}, ${result.edgeConflicts} edge${result.edgeConflicts !== 1 ? "s" : ""})`
       : "";
+    const resolvedDetail = result.resolvedByBase
+      ? `, ${result.resolvedByBase} resolved by base`
+      : "";
 
     if (totalConflicts === 0) {
       success(
-        `Merged: ${result.clean} clean, ${result.removedClean} removed, 0 conflicts`
+        `Merged: ${result.clean} clean, ${result.removedClean} removed${resolvedDetail}, 0 conflicts`
       );
     } else {
       console.log(
-        pc.yellow(`  ⚠ Merged: ${result.clean} clean, ${totalConflicts} conflicts${conflictDetail}`)
+        pc.yellow(`  ⚠ Merged: ${result.clean} clean${resolvedDetail}, ${totalConflicts} conflicts${conflictDetail}`)
       );
       info(`Run ${pc.cyan("megamemory conflicts")} to view, or let your AI agent run ${pc.cyan("/merge")} to resolve.`);
     }

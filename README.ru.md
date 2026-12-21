@@ -51,6 +51,7 @@ MegaMemory — [MCP](https://modelcontextprotocol.io/)-сервер, котор�
 - [MCP-инструменты](#mcp-инструменты)
   - [`understand`: compact recall и бюджет](#understand-compact-recall-и-бюджет)
 - [CLI](#cli)
+  - [Синхронизация через git](#синхронизация-через-git)
   - [Git-хуки](#git-хуки)
   - [Какие команды не пишут в базу](#какие-команды-не-пишут-в-базу)
 - [Переменные окружения](#переменные-окружения)
@@ -879,7 +880,8 @@ collapsed-локаторами с зависимыми выводами (`meta.a
 | `megamemory expire --ids a,b --until <DATE\|past> [--apply]` | Атомарно задать/заменить `valid_until` (по умолчанию dry-run; `past` означает вчера); `--report <json>` — альтернативный источник id |
 | `megamemory expire --scan [--json] [--repo PATH]` | Read-only обзор кандидатов на expiry; `--json` печатает версионный отчёт для пути применения через `--report`; `--scan --apply` запрещён |
 | `megamemory telemetry-report [--file PATH] [--tariff-version VER] [--json]` | Офлайн-агрегат локальной J0-телеметрии JSONL (без базы и сети): вызовы/исходы, latency p50/p95, категории записей памяти. Провайдерские токены и деньги появляются только из реально переданного клиентом usage — иначе явный `unavailable` (не нули); см. [docs/telemetry.md](docs/telemetry.md) |
-| `megamemory merge`, `conflicts`, `resolve` | Двусторонний merge графов между ветками |
+| `megamemory merge`, `conflicts`, `resolve` | Двусторонний (или трёхсторонний с `--base`) merge графов между ветками |
+| `megamemory sync init\|pull\|push\|status\|uninstall` | Синхронизация графа знаний через git с отслеживаемым снимком `.megamemory/shared.db` и трёхсторонним in-place слиянием в живую базу |
 
 ### Слияние двух баз
 
@@ -888,14 +890,24 @@ collapsed-локаторами с зависимыми выводами (`meta.a
 
 ```bash
 megamemory merge main.db feature.db --into merged.db
+megamemory merge main.db feature.db --base ancestor.db --into merged.db
 ```
 
-- Оба входа открываются readonly, результат публикуется атомарно: без `--into`
-  выход перезаписывает `file1` через временный файл + rename. Отклонённый merge
-  не публикует ничего.
-- Идентичные узлы и рёбра склеиваются молча. Разошедшиеся копии сохраняются
-  как две подписанные версии (`--left-label <имя>` / `--right-label <имя>`,
-  по умолчанию — имена файлов) и помечаются для разбора.
+> **Предупреждение:** не запускайте `megamemory merge` на базе, открытой в
+> запущенном MCP-сервере. `merge` публикует результат через временный файл и
+> переименование, что на Windows даёт `EBUSY`/`EPERM` и может повредить WAL.
+> Для живой базы используйте `megamemory sync pull`.
+
+- Оба входа (и необязательный предок `--base`) открываются readonly, результат
+  публикуется атомарно: без `--into` выход перезаписывает `file1` через
+  временный файл + rename. Отклонённый merge не публикует ничего.
+- Идентичные узлы и рёбра склеиваются молча. С `--base <FILE>` правки,
+  сделанные от предка только с одной стороны, берутся автоматически без
+  конфликта; удалённое мягкое удаление узла, на который ещё ссылаются живые
+  рёбра `informed_by`, оставляет узел живым в конфликтной группе. Без `--base`
+  разошедшиеся копии сохраняются как две подписанные версии
+  (`--left-label <имя>` / `--right-label <имя>`, по умолчанию — имена файлов) и
+  помечаются для разбора.
 - Слияние строго попарное: третья различающаяся версия одного узла отклоняет
   весь merge — сначала разбери конфликты источников. Три и более баз сливай
   последовательно, по одной паре.
@@ -913,6 +925,83 @@ workflow-состояние проигравшей копии переезжаю
 базу через `--db <путь>` → `MEGAMEMORY_DB_PATH` → `<cwd>/.megamemory/knowledge.db`.
 Разбор может сделать AI-агент через MCP-инструменты `list_conflicts` /
 `resolve_conflict` (workflow `/merge`).
+
+### Синхронизация через git
+
+`megamemory sync` синхронизирует графы знаний проекта между ветками git и
+машинами, не коммитя живую WAL-базу. Используются три файла базы в каталоге
+`--db` (по умолчанию `.megamemory/`):
+
+| Файл | Роль | Git |
+|---|---|---|
+| `.megamemory/knowledge.db` | Живая база, с которой работает MCP | игнорируется |
+| `.megamemory/base.db` | Слепок последнего применённого/опубликованного снимка (предок для 3-way) | игнорируется |
+| `.megamemory/shared.db` | Транспортный снимок (`VACUUM INTO` без `timeline`/`usage`) | **отслеживается** (`binary`) |
+
+Перед применением входящего снимка `sync pull` также сохраняет резервную копию
+в `.megamemory/backups/pre-sync-<время>.db` (игнорируется git, хранятся
+последние 5).
+
+**Рабочий процесс:**
+
+```bash
+# 1. Первый участник в репозитории
+megamemory sync init [--repo PATH]   # управляемые блоки в .gitignore/.gitattributes, хуки, первый shared.db
+git add .gitignore .gitattributes .megamemory/shared.db
+git commit -m "chore: enable megamemory git sync"
+
+# 2. Перед коммитом своих изменений в знаниях
+megamemory sync push [--dry-run]     # откажет, если shared.db расходится с base.db (сначала sync pull)
+git add .megamemory/shared.db && git commit -m "chore: sync knowledge graph"
+
+# 3. Коллега после git clone
+megamemory sync init
+megamemory sync pull                 # создаст живую базу, если её нет, и применит shared.db
+```
+
+- **Коммитьте сразу после `sync push`.** Всегда коммитьте
+  `.megamemory/shared.db` сразу после `sync push`, чтобы `base.db` и
+  закоммиченный снимок оставались согласованными.
+- **Автоматический `pull` при обновлениях из git.** `sync init` ставит хуки
+  POSIX sh (`post-merge`, `post-rewrite`, `post-checkout` при смене ветки),
+  вызывающие `megamemory sync pull --quiet`. Входящие таблицы знания
+  применяются в `.megamemory/knowledge.db` на месте одной транзакцией
+  `BEGIN IMMEDIATE`: запущенный MCP-сервер продолжает работать и видит новые
+  узлы без перезапуска, а локальные таблицы `meta`/`timeline`/`usage` не
+  меняются. Хук всегда завершается с кодом 0, чтобы сбой sync не ронял
+  `git pull`; ручной `megamemory sync pull` эквивалентен хуку.
+- **Проверка и удаление.** `megamemory sync status [--repo PATH]` показывает
+  пути, git-состояние `shared.db`, состояние хуков и расхождения (только
+  чтение). `megamemory sync uninstall [--repo PATH]` снимает только управляемые
+  блоки и созданные `sync init` файлы хуков, не трогая файлы баз.
+- **Разрешение git-конфликта по `shared.db`.** Если `git merge` или
+  `git rebase` остановился с бинарным конфликтом в `.megamemory/shared.db`,
+  выполните:
+
+  ```bash
+  megamemory sync pull --resolve-conflict
+  ```
+
+  Команда читает стадии индекса `:2:` и `:3:`, определяет удалённую сторону по
+  совпадению другой с `base.db` (работает и в merge, и в rebase), вливает
+  изменения в живую базу, обновляет `shared.db` и печатает следующий шаг git
+  (`git add .megamemory/shared.db`, затем `git commit` или
+  `git rebase --continue`), сама индекс git не трогает. Если ни одна стадия не
+  равна `base.db`, команда завершается с кодом 1 и печатает ручной рецепт.
+  `megamemory sync pull --adopt-base` приравнивает `base.db` к текущему
+  `shared.db`, не трогая живую базу (следующий `sync push` опубликует локальные
+  версии). Конфликты уровня графа (обе стороны правили один узел) разбираются
+  через `megamemory conflicts` / `megamemory resolve`.
+- **Ограничения:**
+  - *Попарное слияние:* как и `megamemory merge`, трёхсторонний sync строго
+    попарный — третья различающаяся версия одного узла отклоняет слияние, пока
+    не разобраны текущие конфликты.
+  - *Жёсткие удаления:* узел, присутствующий в `base.db` и живой базе, но
+    отсутствующий в `shared.db`, автоматически не удаляется; `sync status`
+    сообщает о нём.
+  - *Рост истории git:* `shared.db` включает векторы узлов (~1.5 КБ на узел на
+    снимок при размерности 384), поэтому каждый закоммиченный `shared.db`
+    увеличивает бинарную историю git пропорционально размеру графа.
 
 ### Предупреждение о записи в память
 
@@ -975,6 +1064,8 @@ megamemory hooks uninstall [--repo PATH]
 | `stats --funnel --json` / `stats --health --json` без `--prune` | readonly | Только точные скриптовые снимки (включая объединённый `--funnel --health --json`); обычный `stats`, funnel/health без JSON и любой путь с `--prune` — RW. |
 | `expire` без `--apply` | readonly | Dry-run проверяет id и показывает замену срока; `--apply` — атомарный RW. |
 | `migrate --dry-run` / `repair-ids --dry-run` | источник не меняется | Настоящая операция выполняется на одноразовом согласованном снимке, source main+WAL сравниваются по fingerprint. |
+| `sync status` | readonly | Показывает пути, git-состояние, хуки и расхождения; никогда не пишет в `meta`, `timeline` и `usage`. |
+| `sync pull --dry-run` / `sync push --dry-run` | источник не меняется | Печатает план изменений, не меняя живую базу, `base.db`, `shared.db` и резервные копии. |
 | тестовый доступ под `MEGAMEMORY_FIXTURES_DIR` | только readonly | Тестовый guard отклоняет RW-открытие закреплённых фикстур. |
 
 Область `MEGAMEMORY_ALLOW_AUTO_MIGRATE=1` намеренно узкая: переменная
@@ -990,8 +1081,10 @@ readonly-путь старой базы даёт `SCHEMA_TOO_OLD_READONLY` с
 план: `stats`, `bench` и `doctor` открывают базу на запись (обычные `stats` и
 `bench` пишут usage-телеметрию, `doctor` может мигрировать старую fork-схему);
 dry-run `consolidate` и `digest` создают RW-`KnowledgeDB`; `serve` и MCP пишут
-usage/timeline и могут выполнять startup-hygiene; `merge`, `resolve`, все
-apply-режимы и пишущие tools меняют документированные цели. Поэтому перед
+usage/timeline и могут выполнять startup-hygiene; `merge` (читая входы и
+необязательный `--base` в режиме readonly), `resolve`, `sync pull`,
+`sync push`, `sync init`, `sync uninstall`, все apply-режимы и пишущие tools
+меняют документированные цели. Поэтому перед
 использованием `fixtures/demo.db` вне защищённых readonly-путей снимите копию.
 
 ---

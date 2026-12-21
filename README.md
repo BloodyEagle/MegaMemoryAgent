@@ -50,6 +50,7 @@ per-project SQLite database at `.megamemory/knowledge.db` — local, portable, y
 - [MCP tools](#mcp-tools)
   - [`understand`: compact recall and budget](#understand-compact-recall-and-budget)
 - [CLI](#cli)
+  - [Syncing across git](#syncing-across-git)
   - [Git hooks](#git-hooks)
   - [Which commands never write to the database](#which-commands-never-write-to-the-database)
 - [Environment](#environment)
@@ -869,7 +870,8 @@ only by `task_add`.
 | `megamemory expire --ids a,b --until <DATE\|past> [--apply]` | Set/replace `valid_until` atomically (dry-run by default; `past` means yesterday); `--report <json>` is the alternate ID source |
 | `megamemory expire --scan [--json] [--repo PATH]` | Read-only review of expiry candidates; `--json` prints the versioned report for the `--report` apply path; `--scan --apply` is refused |
 | `megamemory telemetry-report [--file PATH] [--tariff-version VER] [--json]` | Offline aggregate of the local J0 telemetry JSONL (no database, no network): calls/outcomes, latency p50/p95, memory-write categories. Provider tokens and money appear only from actually supplied client usage — otherwise explicit `unavailable` (never zeros); see [docs/telemetry.md](docs/telemetry.md) |
-| `megamemory merge`, `conflicts`, `resolve` | Two-way merge of graphs across branches |
+| `megamemory merge`, `conflicts`, `resolve` | Two-way (or 3-way with `--base`) merge of graphs across branches |
+| `megamemory sync init\|pull\|push\|status\|uninstall` | Sync the knowledge graph across git via tracked `.megamemory/shared.db` and 3-way in-place merge into the live database |
 
 ### Merging two databases
 
@@ -878,14 +880,24 @@ work back from another branch or machine, or consolidating a backup into a live 
 
 ```bash
 megamemory merge main.db feature.db --into merged.db
+megamemory merge main.db feature.db --base ancestor.db --into merged.db
 ```
 
-- Both inputs are opened read-only and the result is published atomically:
-  without `--into` the output overwrites `file1` via a temp file + rename.
-  A rejected merge publishes nothing.
-- Identical nodes and edges merge silently. Divergent copies are kept as two
-  labeled versions (`--left-label <name>` / `--right-label <name>`, defaults
-  come from the file names) and flagged for resolution.
+> **Warning:** Do not run `megamemory merge` against a database currently open
+> in a running MCP server. `merge` publishes by temp file + rename, which fails
+> with `EBUSY`/`EPERM` on Windows and can corrupt WAL state. For a live
+> database, use `megamemory sync pull` instead.
+
+- Both inputs (and the optional `--base` ancestor) are opened read-only and the
+  result is published atomically: without `--into` the output overwrites `file1`
+  via a temp file + rename. A rejected merge publishes nothing.
+- Identical nodes and edges merge silently. With `--base <FILE>`, edits made on
+  only one side since the ancestor are taken automatically without creating a
+  conflict; a remote soft-delete of a node that still has live `informed_by`
+  supporters is kept alive as a conflict group. Without `--base`, divergent
+  copies are kept as two labeled versions (`--left-label <name>` /
+  `--right-label <name>`, defaults come from the file names) and flagged for
+  resolution.
 - The merge is strictly pairwise: a third divergent version of the same node
   rejects the whole merge — resolve source conflicts first. Three or more
   databases: merge sequentially, one pair at a time.
@@ -903,6 +915,79 @@ copy's edges and workflow state to the survivor. Both commands locate the
 database via `--db <path>` → `MEGAMEMORY_DB_PATH` → `<cwd>/.megamemory/knowledge.db`.
 The same review can be done by an AI agent through the MCP tools
 `list_conflicts` / `resolve_conflict` (the `/merge` workflow).
+
+### Syncing across git
+
+`megamemory sync` keeps per-project knowledge graphs in sync across git branches
+and machines without committing the live WAL database. It uses three database
+files in the directory of `--db` (default `.megamemory/`):
+
+| File | Role | Git |
+|---|---|---|
+| `.megamemory/knowledge.db` | Live database used by MCP | ignored |
+| `.megamemory/base.db` | Snapshot of the last applied/published state (3-way ancestor) | ignored |
+| `.megamemory/shared.db` | Transport snapshot (`VACUUM INTO` without `timeline`/`usage`) | **tracked** (`binary`) |
+
+Before applying an incoming snapshot, `sync pull` also writes a pre-sync backup
+to `.megamemory/backups/pre-sync-<time>.db` (git-ignored, last 5 kept).
+
+**Workflow:**
+
+```bash
+# 1. First contributor in the repository
+megamemory sync init [--repo PATH]   # managed blocks in .gitignore/.gitattributes, hooks, initial shared.db
+git add .gitignore .gitattributes .megamemory/shared.db
+git commit -m "chore: enable megamemory git sync"
+
+# 2. Before committing your knowledge changes
+megamemory sync push [--dry-run]     # refuses if shared.db differs from base.db (run sync pull first)
+git add .megamemory/shared.db && git commit -m "chore: sync knowledge graph"
+
+# 3. Colleague after git clone
+megamemory sync init
+megamemory sync pull                 # creates live DB if missing and applies shared.db
+```
+
+- **Commit immediately after `sync push`.** Always commit `.megamemory/shared.db`
+  right after `sync push` so `base.db` and the committed snapshot stay aligned.
+- **Automatic `pull` on git updates.** `sync init` installs POSIX sh hooks
+  (`post-merge`, `post-rewrite`, `post-checkout` on branch switch) that run
+  `megamemory sync pull --quiet`. Incoming knowledge tables are applied into
+  `.megamemory/knowledge.db` in place inside one `BEGIN IMMEDIATE` transaction:
+  the running MCP server keeps working and sees new nodes without restart, and
+  local `meta`/`timeline`/`usage` tables are untouched. The hook always exits 0
+  so a sync failure never breaks `git pull`; manual `megamemory sync pull`
+  behaves identically.
+- **Inspecting and removing.** `megamemory sync status [--repo PATH]` reports
+  paths, git state of `shared.db`, hook status, and divergence (read-only).
+  `megamemory sync uninstall [--repo PATH]` removes only the managed blocks and
+  hook files created by `sync init`, leaving all database files intact.
+- **Resolving a git conflict on `shared.db`.** If `git merge` or `git rebase`
+  stops with a binary conflict on `.megamemory/shared.db`, run:
+
+  ```bash
+  megamemory sync pull --resolve-conflict
+  ```
+
+  It reads index stages `:2:` and `:3:`, identifies the remote stage by
+  comparing against `base.db` (works in both merge and rebase), merges into the
+  live database, updates `shared.db`, and prints the next git command
+  (`git add .megamemory/shared.db`, then `git commit` or `git rebase --continue`)
+  without modifying the git index itself. If neither stage matches `base.db`,
+  it exits with code 1 and prints manual recovery steps. Use
+  `megamemory sync pull --adopt-base` to reset `base.db` to the current
+  `shared.db` without touching the live database (the next `sync push` will then
+  publish local versions). Graph-level conflicts (both sides edited the same
+  node) are resolved with `megamemory conflicts` / `megamemory resolve`.
+- **Limits:**
+  - *Pairwise merge:* like `megamemory merge`, 3-way sync is strictly pairwise —
+    a third divergent copy of the same node rejects the merge until existing
+    conflicts are resolved.
+  - *Hard deletes:* a node present in `base.db` and live but absent from
+    `shared.db` is not hard-deleted automatically; `sync status` reports it.
+  - *Git history size:* `shared.db` includes node embeddings (~1.5 KB per node
+    per snapshot at 384 dimensions), so each committed `shared.db` adds binary
+    data to git history proportional to graph size.
 
 ### Memory recording warning
 
@@ -966,6 +1051,8 @@ The full access matrix lives in [docs/readonly.md](docs/readonly.md).
 | `stats --funnel --json` / `stats --health --json` without `--prune` | read-only | The exact scripted snapshots only (combined `--funnel --health --json` too); plain `stats`, non-JSON funnel/health, and any `--prune` path are RW. |
 | `expire` without `--apply` | read-only | Dry-run validates IDs and reports the replacement expiry; `--apply` is atomic RW. |
 | `migrate --dry-run` / `repair-ids --dry-run` | unchanged source | Run the real operation on a disposable coherent snapshot and fingerprint source main+WAL. |
+| `sync status` | read-only | Inspects paths, git state, hooks and divergence; never writes to `meta`, `timeline` or `usage`. |
+| `sync pull --dry-run` / `sync push --dry-run` | unchanged source | Prints the planned changes without modifying the live database, `base.db`, `shared.db` or backups. |
 | test access under `MEGAMEMORY_FIXTURES_DIR` | read-only only | A test guard rejects RW opens of pinned fixtures. |
 
 `MEGAMEMORY_ALLOW_AUTO_MIGRATE=1` has a deliberately narrow scope: it changes
@@ -981,8 +1068,10 @@ Every other database command is RW even when its high-level operation sounds
 like a plan: `stats`, `bench` and `doctor` open the database for writing (plain
 `stats` and `bench` write usage telemetry, `doctor` may migrate an old fork
 schema); `consolidate` and `digest` dry-runs construct an RW `KnowledgeDB`;
-`serve` and MCP write usage/timeline and may perform startup hygiene; `merge`,
-`resolve`, all apply modes, and write tools mutate their documented targets.
+`serve` and MCP write usage/timeline and may perform startup hygiene; `merge`
+(reading its inputs and optional `--base` read-only), `resolve`, `sync pull`,
+`sync push`, `sync init`, `sync uninstall`, all apply modes, and write tools
+mutate their documented targets.
 Therefore copy `fixtures/demo.db` before using it outside the guarded
 read-only paths.
 

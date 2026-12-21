@@ -1602,6 +1602,16 @@ export interface MergeResult {
    * молчаливым удалением — left первым, right заполняет только отсутствующее.
    */
   workflowConflicts?: number;
+  /**
+   * Plan 44 (S1): number of nodes/edges cleanly resolved via 3-way comparison
+   * against --base. Absent when 0 or no base was provided.
+   */
+  resolvedByBase?: number;
+  /**
+   * Plan 44 (S1): number of tombstones turned into conflicts because live
+   * informed_by edges still reference the node. Absent when 0.
+   */
+  protectedTombstones?: number;
 }
 
 // ---- Provenance tools (plan 3 §4.2) ----
