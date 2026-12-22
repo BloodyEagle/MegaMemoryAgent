@@ -5,8 +5,9 @@ import path from "node:path";
 import Database from "libsql";
 import { afterEach, describe, expect, it } from "vitest";
 import { KnowledgeDB, SCHEMA_VERSION } from "../db.js";
+import { writeProjectHooksConfig } from "../hooks-config.js";
 import { snapshotDb } from "../migrate.js";
-import { resolveSyncPaths, syncPull, syncPush, syncStatus } from "../sync.js";
+import { resolveSyncPaths, syncHookRun, syncPull, syncPush, syncStatus } from "../sync.js";
 import { syncInit } from "../sync-init.js";
 import { cleanupDir } from "./helpers/cleanup.js";
 
@@ -587,5 +588,49 @@ describe("sync pull/push/status (Plan 44 S3)", () => {
     } finally {
       liveAfter.close();
     }
+  });
+
+  it("15. Plan 45 S2a: syncHookRun is a no-op when group disabled, no-op when unconfigured, and validates save/push/merge contracts", async () => {
+    const dir = makeTempDir("mm-sync-hookrun-");
+    git(dir, ["init"]);
+    git(dir, ["config", "user.name", "T"]);
+    git(dir, ["config", "user.email", "t@local"]);
+    const livePath = path.join(dir, ".megamemory", "knowledge.db");
+
+    // 1) Disabled by default (no config file) -> disabled for all 3 groups
+    expect((await syncHookRun({ group: "save", dbPath: livePath, repoPath: dir })).action).toBe("disabled");
+    expect((await syncHookRun({ group: "merge", dbPath: livePath, repoPath: dir })).action).toBe("disabled");
+    expect((await syncHookRun({ group: "push", dbPath: livePath, repoPath: dir })).action).toBe("disabled");
+
+    // 2) Enabled in config, but no live DB and no shared DB -> graceful no-ops
+    writeProjectHooksConfig(livePath, { save: true, merge: true, push: true });
+    expect((await syncHookRun({ group: "save", dbPath: livePath, repoPath: dir })).action).toBe("no_live_db");
+    expect((await syncHookRun({ group: "push", dbPath: livePath, repoPath: dir })).action).toBe("not_configured");
+    const mergeEmpty = await syncHookRun({ group: "merge", dbPath: livePath, repoPath: dir });
+    expect(mergeEmpty.action).toBe("pulled");
+    expect(mergeEmpty.pullResult?.action).toBe("not_configured");
+
+    // 3) Live DB exists but sync not configured (no shared.db, no .gitignore block) -> save is not_configured
+    insertNode(livePath, "n1", "N1", "v1");
+    expect((await syncHookRun({ group: "save", dbPath: livePath, repoPath: dir })).action).toBe("not_configured");
+
+    // 4) Configure sync, commit shared.db -> push is clean, save is up_to_date
+    syncInit({ repoPath: dir });
+    git(dir, ["add", ".gitignore", ".gitattributes", ".megamemory/shared.db"]);
+    git(dir, ["commit", "-m", "init sync"]);
+    expect((await syncHookRun({ group: "save", dbPath: livePath, repoPath: dir })).action).toBe("up_to_date");
+    expect((await syncHookRun({ group: "push", dbPath: livePath, repoPath: dir })).action).toBe("clean");
+
+    // 5) Modify live DB -> push rejects, save snapshots and stages shared.db
+    insertNode(livePath, "n2", "N2", "v2");
+    await expect(syncHookRun({ group: "push", dbPath: livePath, repoPath: dir })).rejects.toThrow(/неопубликованные знания/);
+    const saved = await syncHookRun({ group: "save", dbPath: livePath, repoPath: dir });
+    expect(saved.action).toBe("saved_and_staged");
+    expect(saved.sharedPath).toBe(".megamemory/shared.db");
+
+    // Shared.db is staged but not committed yet -> push rejects
+    await expect(syncHookRun({ group: "push", dbPath: livePath, repoPath: dir })).rejects.toThrow(/не закоммичен/);
+    git(dir, ["commit", "-m", "commit shared"]);
+    expect((await syncHookRun({ group: "push", dbPath: livePath, repoPath: dir })).action).toBe("clean");
   });
 });

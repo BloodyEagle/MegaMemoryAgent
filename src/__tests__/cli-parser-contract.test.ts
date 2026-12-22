@@ -9,10 +9,16 @@ const mocks = vi.hoisted(() => ({
   candidates: vi.fn(() => ({ candidates: [], candidates_truncated: 0 })),
   merge: vi.fn(),
 }));
-vi.mock("../db.js", () => ({ KnowledgeDB: class {
-  constructor(file: string) { mocks.open(file); }
-  close() {}
-} }));
+vi.mock("../db.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../db.js")>();
+  return {
+    ...actual,
+    KnowledgeDB: class {
+      constructor(file: string) { mocks.open(file); }
+      close() {}
+    },
+  };
+});
 vi.mock("../consolidate.js", () => ({ findDuplicates: mocks.candidates, mergeNodes: vi.fn() }));
 vi.mock("../merge.js", () => ({
   MergeEngine: class { merge(...args: unknown[]) { return mocks.merge(...args); } },
@@ -21,7 +27,9 @@ vi.mock("../merge.js", () => ({
 }));
 vi.mock("../tools.js", () => ({ resolveConflict: vi.fn() }));
 import { runConsolidate } from "../consolidate-cli.js";
+import { runHooks } from "../hooks.js";
 import { runMerge } from "../merge-cli.js";
+import { runSync } from "../sync-cli.js";
 
 let tmp: string;
 beforeEach(() => {
@@ -78,5 +86,32 @@ describe("P-01 CLI boundaries", () => {
     await runMerge([left, right, `--into=${output}`]);
     expect(mocks.merge).toHaveBeenCalledWith(left, right, output, { leftLabel: undefined, rightLabel: undefined });
     expect(fs.readFileSync(left, "utf8")).toBe("left.db");
+  });
+
+  it.each([
+    ["pull", "--hooks"],
+    ["push", "--hooks=all"],
+    ["status", "--hooks=save"],
+    ["init", "--hooks="],
+    ["init", "--hooks=commit-msg"],
+    ["init", "--hooks=bogus"],
+    ["init", "--hooks=save", "--hooks=merge"],
+    ["hook-run"],
+    ["hook-run", "commit-msg"],
+    ["hook-run", "save", "extra"],
+  ])("Plan 45: invalid sync CLI flags %j reject before accessing git or DB", async (...args) => {
+    await expect(runSync(args)).rejects.toThrow();
+    expect(mocks.open).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["enable"],
+    ["disable"],
+    ["enable", "unknown-group"],
+    ["enable", "save,save"],
+    ["disable", "none"],
+    ["status", "extra"],
+  ])("Plan 45: invalid hooks CLI args %j reject before accessing git or files", (...args) => {
+    expect(() => runHooks(args)).toThrow();
   });
 });

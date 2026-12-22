@@ -5,6 +5,7 @@ import path from "node:path";
 import Database from "libsql";
 import { autoMigrateIfNeeded, openStartupDatabase } from "./auto-migrate.js";
 import { KnowledgeDB, SCHEMA_VERSION } from "./db.js";
+import { readProjectHooksConfig, type SyncHookGroup } from "./hooks-config.js";
 import { MergeEngine } from "./merge.js";
 import { snapshotDb } from "./migrate.js";
 import {
@@ -101,6 +102,25 @@ export interface SyncStatusReport {
   sharedVsBase?: SyncDivergenceSummary;
   hardDeletedInShared?: string[];
   unresolvedConflicts: number;
+}
+
+export interface SyncHookRunOptions {
+  group: SyncHookGroup;
+  dbPath: string;
+  repoPath?: string;
+}
+
+export interface SyncHookRunResult {
+  action:
+    | "disabled"
+    | "no_live_db"
+    | "not_configured"
+    | "up_to_date"
+    | "saved_and_staged"
+    | "pulled"
+    | "clean";
+  sharedPath?: string;
+  pullResult?: SyncPullResult;
 }
 
 class DryRunAbort extends Error {
@@ -979,4 +999,190 @@ export function syncStatus(dbPath: string, repoPath?: string): SyncStatusReport 
     hardDeletedInShared,
     unresolvedConflicts,
   };
+}
+
+function canonicalizePathForSync(targetPath: string): string {
+  const abs = path.resolve(targetPath);
+  const parts: string[] = [];
+  let cursor = abs;
+  while (true) {
+    try {
+      const real = fs.realpathSync.native(cursor);
+      return parts.length > 0 ? path.join(real, ...parts.reverse()) : real;
+    } catch {
+      const parent = path.dirname(cursor);
+      if (parent === cursor) return abs;
+      parts.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+function relativeInsideRootForSync(root: string, target: string): string | null {
+  const canonRoot = canonicalizePathForSync(root);
+  const canonTarget = canonicalizePathForSync(target);
+  const rel = path.relative(canonRoot, canonTarget);
+  if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    return null;
+  }
+  return rel.split(path.sep).join("/");
+}
+
+function hasGitignoreSyncBlockForDir(repoRoot: string, relDir: string): boolean {
+  const giPath = path.join(repoRoot, ".gitignore");
+  if (!fs.existsSync(giPath)) return false;
+  let text: string;
+  try {
+    text = fs.readFileSync(giPath, "utf8");
+  } catch {
+    return false;
+  }
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  const scopedPrefix = `# >>> megamemory:sync:${relDir} `;
+  if (lines.some((line) => line.startsWith(scopedPrefix))) {
+    return true;
+  }
+  // Recognize legacy v2.16.0 `# >>> megamemory:sync` block if its body targets this relDir.
+  const legacyStart = lines.findIndex((line) => line.startsWith("# >>> megamemory:sync "));
+  if (legacyStart === -1) return false;
+  const legacyEnd = lines.findIndex((line, idx) => idx > legacyStart && line === "# <<< megamemory:sync");
+  if (legacyEnd === -1) return false;
+  const expectedLine = `!${relDir}/shared.db`;
+  return lines.slice(legacyStart + 1, legacyEnd).some((line) => line === expectedLine);
+}
+
+/**
+ * Execute a per-project git sync hook (`save` = pre-commit, `merge` = post-*, `push` = pre-push).
+ * Always checks `<dbDir>/megamemory.config.json` first: when the group flag is not `true`,
+ * exits immediately as a no-op (`action: "disabled"`).
+ * @param options Hook group, live database path, and optional repository path.
+ * @returns Action taken by the hook runner.
+ */
+export async function syncHookRun(options: SyncHookRunOptions): Promise<SyncHookRunResult> {
+  const cfg = readProjectHooksConfig(options.dbPath, { strict: false });
+  if (cfg.error) {
+    console.error(`megamemory: предупреждение конфига хуков — ${cfg.error}`);
+  }
+  if (!cfg.config[options.group]) {
+    return { action: "disabled" };
+  }
+
+  if (options.group === "merge") {
+    const pullResult = await syncPull({
+      dbPath: options.dbPath,
+      repoPath: options.repoPath,
+      quiet: true,
+    });
+    return { action: "pulled", pullResult };
+  }
+
+  const paths = resolveSyncPaths(options.dbPath);
+
+  if (options.group === "save") {
+    if (!fs.existsSync(paths.livePath)) {
+      return { action: "no_live_db" };
+    }
+
+    const probeDir = options.repoPath
+      ? path.resolve(options.repoPath)
+      : fs.existsSync(paths.dir)
+        ? paths.dir
+        : process.cwd();
+    const rootRes = runGitText(probeDir, ["rev-parse", "--show-toplevel"]);
+    const sharedExists = fs.existsSync(paths.sharedPath);
+    if (rootRes.status !== 0 || !rootRes.stdout.trim()) {
+      if (!sharedExists) return { action: "not_configured" };
+      throw new Error(`megamemory pre-commit (save): не удалось определить корень git-репозитория: ${rootRes.stderr.trim()}`);
+    }
+    const repoRoot = rootRes.stdout.trim();
+    const relDir = relativeInsideRootForSync(repoRoot, paths.dir);
+    const relShared = relativeInsideRootForSync(repoRoot, paths.sharedPath);
+    const hasGiBlock = relDir !== null && relDir !== "" ? hasGitignoreSyncBlockForDir(repoRoot, relDir) : false;
+
+    if (!sharedExists && !hasGiBlock) {
+      return { action: "not_configured" };
+    }
+
+    if (sharedExists) {
+      const sharedDiverged = withTempReadCopy(paths.sharedPath, paths.dir, (sharedCopy) => {
+        if (!fs.existsSync(paths.basePath)) return true;
+        return !compareKnowledgeFiles(sharedCopy, paths.basePath);
+      });
+      if (sharedDiverged) {
+        throw new Error(
+          "megamemory pre-commit (save): shared.db содержит неслитые изменения относительно base.db — "
+          + "сначала выполни megamemory sync pull (или обойди хук через git commit --no-verify).",
+        );
+      }
+      if (fs.existsSync(paths.basePath) && compareKnowledgeFiles(paths.livePath, paths.basePath)) {
+        return { action: "up_to_date" };
+      }
+    }
+
+    if (!relShared) {
+      throw new Error(
+        `megamemory pre-commit (save): путь shared.db (${paths.sharedPath}) находится вне рабочего дерева git (${repoRoot}).`,
+      );
+    }
+
+    syncPush({ dbPath: paths.livePath });
+
+    const addRes = runGitText(repoRoot, ["add", "--", relShared]);
+    if (addRes.status !== 0) {
+      throw new Error(
+        `megamemory pre-commit (save): не удалось добавить ${relShared} в индекс (git add): ${addRes.stderr.trim()}`,
+      );
+    }
+    return { action: "saved_and_staged", sharedPath: relShared };
+  }
+
+  // options.group === "push" (pre-push, strictly read-only: H7)
+  if (!fs.existsSync(paths.sharedPath)) {
+    return { action: "not_configured" };
+  }
+
+  const probeDir = options.repoPath
+    ? path.resolve(options.repoPath)
+    : fs.existsSync(paths.dir)
+      ? paths.dir
+      : process.cwd();
+  const rootRes = runGitText(probeDir, ["rev-parse", "--show-toplevel"]);
+  if (rootRes.status !== 0 || !rootRes.stdout.trim()) {
+    throw new Error(`megamemory pre-push: не удалось определить корень git-репозитория: ${rootRes.stderr.trim()}`);
+  }
+  const repoRoot = rootRes.stdout.trim();
+  const relShared = relativeInsideRootForSync(repoRoot, paths.sharedPath);
+  if (!relShared) {
+    throw new Error(
+      `megamemory pre-push: путь shared.db (${paths.sharedPath}) находится вне рабочего дерева git (${repoRoot}).`,
+    );
+  }
+
+  const statusRes = runGitText(repoRoot, ["status", "--porcelain", "--", relShared]);
+  if (statusRes.status !== 0) {
+    throw new Error(`megamemory pre-push: не удалось проверить git status для ${relShared}: ${statusRes.stderr.trim()}`);
+  }
+  if (statusRes.stdout.trim().length > 0) {
+    throw new Error(
+      `megamemory pre-push: снимок ${relShared} изменён, но не закоммичен. `
+      + "Закоммить его перед git push (или используй git push --no-verify).",
+    );
+  }
+
+  if (fs.existsSync(paths.livePath)) {
+    if (!fs.existsSync(paths.basePath)) {
+      throw new Error(
+        "megamemory pre-push: живая база и shared.db существуют, но base.db отсутствует — "
+        + "выполни megamemory sync pull перед push.",
+      );
+    }
+    if (!compareKnowledgeFiles(paths.livePath, paths.basePath)) {
+      throw new Error(
+        `megamemory pre-push: в живой базе есть неопубликованные знания. `
+        + `Выполни: megamemory sync push && git add ${relShared} && git commit (или git push --no-verify).`,
+      );
+    }
+  }
+
+  return { action: "clean" };
 }

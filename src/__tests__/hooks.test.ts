@@ -305,4 +305,19 @@ describe("hooks install/uninstall/status (T2 cases 7–15)", () => {
     for (const action of ["install", "uninstall", "status"]) expect(() => hooks(action)).toThrow(/symlink/);
     expect(fs.readFileSync(foreign, "utf8")).toBe("#!/bin/sh\n# untouched\n");
   });
+
+  it("enable/disable commit-msg works without sync init and never creates .megamemory in an empty repo", () => {
+    runHooks(["enable", "commit-msg", "--repo", repo]);
+    expect(fs.existsSync(hook)).toBe(true);
+    expect(fs.existsSync(path.join(repo, ".megamemory"))).toBe(false);
+
+    runHooks(["disable", "all", "--repo", repo]);
+    expect(fs.existsSync(hook)).toBe(false);
+    expect(fs.existsSync(path.join(repo, ".megamemory"))).toBe(false);
+
+    // Invalid targets rejected before modifying anything
+    expect(() => runHooks(["enable", "--repo", repo])).toThrow();
+    expect(() => runHooks(["enable", "bogus", "--repo", repo])).toThrow(/Неизвестная цель/);
+    expect(() => runHooks(["disable", "none", "--repo", repo])).toThrow(/не поддерживается/);
+  });
 });
