@@ -3,11 +3,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  checkForeignSh,
   checkSafeFilePath,
   readBlock,
   removeBlock,
   upsertBlock,
+  validateBlockTarget,
   type ManagedBlockSpec,
 } from "./managed-block.js";
 import { resolveSyncPaths, syncPush } from "./sync.js";
@@ -17,24 +17,8 @@ const SYNC_END_MARKER = "# <<< megamemory:sync";
 const HOOK_NAMES = ["post-merge", "post-rewrite", "post-checkout"] as const;
 export type SyncHookName = (typeof HOOK_NAMES)[number];
 
-const GITIGNORE_SPEC: ManagedBlockSpec = {
-  startMarker: SYNC_START_MARKER,
-  endMarker: SYNC_END_MARKER,
-  body: ["!.megamemory/", ".megamemory/*", "!.megamemory/shared.db"].join("\n"),
-  eolMode: "preserve",
-  errorPrefix: "megamemory sync",
-};
-
-const GITATTRIBUTES_SPEC: ManagedBlockSpec = {
-  startMarker: SYNC_START_MARKER,
-  endMarker: SYNC_END_MARKER,
-  body: ".megamemory/shared.db binary",
-  eolMode: "preserve",
-  errorPrefix: "megamemory sync",
-};
-
 export interface SyncInitOptions {
-  repoPath: string;
+  repoPath?: string;
   dbPath?: string;
   nodeExecPath?: string;
   entryPoint?: string;
@@ -42,10 +26,12 @@ export interface SyncInitOptions {
 
 export interface SyncInitResult {
   repoRoot: string;
+  relDir: string;
+  relDbPath: string;
   hooksDirNote: string;
-  hooks: Record<SyncHookName, { path: string; status: "installed" | "already_present" }>;
-  gitignoreStatus: "installed" | "already_present";
-  gitattributesStatus: "installed" | "already_present";
+  hooks: Record<SyncHookName, { path: string; status: "installed" | "updated" | "already_present" }>;
+  gitignoreStatus: "installed" | "updated" | "already_present";
+  gitattributesStatus: "installed" | "updated" | "already_present";
   snapshotAction: "created" | "existing_shared" | "no_live_db";
   sharedPath: string;
 }
@@ -57,11 +43,24 @@ export interface SyncUninstallResult {
   gitattributesStatus: "removed" | "absent";
 }
 
+export interface SyncHookHealth {
+  path: string;
+  installed: boolean;
+  executable: boolean;
+  outdated?: boolean;
+  bakedNode?: string;
+  bakedEntry?: string;
+  bakedDb?: string;
+  missingNode?: boolean;
+  missingEntry?: boolean;
+  missingDb?: boolean;
+}
+
 export interface SyncHooksInspection {
   inRepo: boolean;
   repoRoot?: string;
   hooksPath?: string;
-  hooks: Partial<Record<SyncHookName, { path: string; installed: boolean; executable: boolean }>>;
+  hooks: Partial<Record<SyncHookName, SyncHookHealth>>;
   gitignoreBlock: boolean;
   gitattributesBlock: boolean;
 }
@@ -87,8 +86,70 @@ function runGit(repo: string, args: string[], optional = false): string | undefi
   return result.stdout.replace(/\r?\n$/, "");
 }
 
+function nearestExistingDir(targetPath: string): string {
+  let current = path.resolve(targetPath);
+  while (true) {
+    try {
+      const st = fs.statSync(current);
+      if (st.isDirectory()) return current;
+    } catch {
+      // walk up
+    }
+    const parent = path.dirname(current);
+    if (parent === current) return current;
+    current = parent;
+  }
+}
+
+function canonicalizePath(targetPath: string): string {
+  const abs = path.resolve(targetPath);
+  const parts: string[] = [];
+  let cursor = abs;
+  while (true) {
+    try {
+      const real = fs.realpathSync.native(cursor);
+      return parts.length > 0 ? path.join(real, ...parts.reverse()) : real;
+    } catch {
+      const parent = path.dirname(cursor);
+      if (parent === cursor) return abs;
+      parts.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+function relativeInsideRoot(root: string, target: string): string | null {
+  const canonRoot = canonicalizePath(root);
+  const canonTarget = canonicalizePath(target);
+  const rel = path.relative(canonRoot, canonTarget);
+  if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    return null;
+  }
+  return rel.split(path.sep).join("/");
+}
+
+function isTrackedByGit(repoRoot: string, targetPath: string): boolean {
+  const rel = relativeInsideRoot(repoRoot, targetPath);
+  if (!rel) return false;
+  const res = spawnSync("git", ["ls-files", "--error-unmatch", "--", rel], {
+    cwd: repoRoot,
+    encoding: "utf8",
+    shell: false,
+    timeout: 30_000,
+    windowsHide: true,
+  });
+  if (res.error) {
+    throw new Error(`megamemory sync: не удалось запустить git ls-files: ${res.error.message}`, { cause: res.error });
+  }
+  return res.status === 0;
+}
+
 function escapeShDoubleQuoted(value: string): string {
   return value.replace(/\\/g, "/").replace(/(["$`])/g, "\\$1");
+}
+
+function unescapeShDoubleQuoted(value: string): string {
+  return value.replace(/\\(["$`\\])/g, "$1");
 }
 
 /**
@@ -104,21 +165,106 @@ export function resolveSyncEntryPoint(override?: string): string {
   return path.resolve(thisDir, "..", "dist", "index.js");
 }
 
-function buildHookBody(name: SyncHookName, nodeExecPath: string, entryPoint: string): string {
-  const nodePosix = escapeShDoubleQuoted(nodeExecPath);
-  const entryPosix = escapeShDoubleQuoted(entryPoint);
-  const cmd = `"${nodePosix}" "${entryPosix}" sync pull --quiet < /dev/null || echo "megamemory: sync pull не удался — выполни megamemory sync pull" >&2`;
-  if (name === "post-checkout") {
-    return `if [ "$3" = "1" ]; then\n  ${cmd}\nfi`;
-  }
-  return cmd;
+function buildGitignoreSpec(relDir?: string): ManagedBlockSpec {
+  const body = relDir
+    ? [`!${relDir}/`, `${relDir}/*`, `!${relDir}/shared.db`].join("\n")
+    : "";
+  const pattern = /^!(.+)\/\n\1\/\*\n!\1\/shared\.db$/;
+  return {
+    startMarker: SYNC_START_MARKER,
+    endMarker: SYNC_END_MARKER,
+    body,
+    eolMode: "preserve",
+    errorPrefix: "megamemory sync",
+    validateBody: (normalized) => pattern.test(normalized),
+  };
 }
 
-function makeHookSpec(name: SyncHookName, nodeExecPath?: string, entryPoint?: string): ManagedBlockSpec {
-  const body = nodeExecPath && entryPoint ? buildHookBody(name, nodeExecPath, entryPoint) : "";
+function buildGitattributesSpec(relDir?: string): ManagedBlockSpec {
+  const body = relDir ? `${relDir}/shared.db binary` : "";
+  const pattern = /^.+\/shared\.db binary$/;
+  return {
+    startMarker: SYNC_START_MARKER,
+    endMarker: SYNC_END_MARKER,
+    body,
+    eolMode: "preserve",
+    errorPrefix: "megamemory sync",
+    validateBody: (normalized) => pattern.test(normalized),
+  };
+}
+
+function buildHookBody(name: SyncHookName, nodeExecPath: string, entryPoint: string, relDbPath: string): string {
+  const nodePosix = escapeShDoubleQuoted(nodeExecPath);
+  const entryPosix = escapeShDoubleQuoted(entryPoint);
+  const dbPosix = escapeShDoubleQuoted(relDbPath);
+  const lines = [
+    `if [ -x "${nodePosix}" ] && [ -f "${entryPosix}" ]; then`,
+    `  "${nodePosix}" "${entryPosix}" sync pull --quiet --db "${dbPosix}" < /dev/null || echo "megamemory: sync pull не удался — выполни megamemory sync pull" >&2`,
+    "else",
+    '  echo "megamemory: sync не запущен — устарели запечённые пути, повтори megamemory sync init" >&2',
+    "fi",
+  ];
+  if (name === "post-checkout") {
+    return ["if [ \"$3\" = \"1\" ]; then", ...lines.map((l) => `  ${l}`), "fi"].join("\n");
+  }
+  return lines.join("\n");
+}
+
+interface ParsedHookBody {
+  format: "current" | "legacy";
+  node: string;
+  entry: string;
+  db?: string;
+}
+
+function parseManagedHookBody(normalized: string, isCheckout: boolean): ParsedHookBody | null {
+  let inner = normalized;
+  if (isCheckout) {
+    const m = inner.match(/^if \[ "\$3" = "1" \]; then\n([\s\S]+)\nfi$/);
+    if (!m) return null;
+    const rawLines = m[1].split("\n");
+    if (!rawLines.every((line) => line.startsWith("  "))) return null;
+    inner = rawLines.map((line) => line.slice(2)).join("\n");
+  }
+
+  // Current S4b/S4e format with [ -x "<node>" ] && [ -f "<entry>" ] guard and explicit --db "<db>".
+  const currentMatch = inner.match(
+    /^if \[ -x "((?:\\.|[^"\\])+)" \] && \[ -f "((?:\\.|[^"\\])+)" \]; then\n  "((?:\\.|[^"\\])+)" "((?:\\.|[^"\\])+)" sync pull --quiet --db "((?:\\.|[^"\\])+)" < \/dev\/null \|\| echo "megamemory: sync pull не удался — выполни megamemory sync pull" >&2\nelse\n  echo "megamemory: sync не запущен — устарели запечённые пути, повтори megamemory sync init" >&2\nfi$/,
+  );
+  if (currentMatch && currentMatch[1] === currentMatch[3] && currentMatch[2] === currentMatch[4]) {
+    return {
+      format: "current",
+      node: unescapeShDoubleQuoted(currentMatch[1]),
+      entry: unescapeShDoubleQuoted(currentMatch[2]),
+      db: unescapeShDoubleQuoted(currentMatch[5]),
+    };
+  }
+
+  // Legacy pre-S4e managed hook format (recognized as outdated managed block for seamless upgrade on repeat `sync init`).
+  const legacyMatch = inner.match(
+    /^"((?:\\.|[^"\\])+)" "((?:\\.|[^"\\])+)" sync pull --quiet < \/dev\/null \|\| echo "megamemory: sync pull не удался — выполни megamemory sync pull" >&2$/,
+  );
+  if (legacyMatch) {
+    return {
+      format: "legacy",
+      node: unescapeShDoubleQuoted(legacyMatch[1]),
+      entry: unescapeShDoubleQuoted(legacyMatch[2]),
+    };
+  }
+
+  return null;
+}
+
+function makeHookSpec(
+  name: SyncHookName,
+  nodeExecPath?: string,
+  entryPoint?: string,
+  relDbPath?: string,
+): ManagedBlockSpec {
   const isCheckout = name === "post-checkout";
-  const singleLinePattern = /^".+" ".+" sync pull --quiet < \/dev\/null \|\| echo "megamemory: sync pull не удался — выполни megamemory sync pull" >&2$/;
-  const checkoutPattern = /^if \[ "\$3" = "1" \]; then\n  ".+" ".+" sync pull --quiet < \/dev\/null \|\| echo "megamemory: sync pull не удался — выполни megamemory sync pull" >&2\nfi$/;
+  const body = nodeExecPath && entryPoint && relDbPath
+    ? buildHookBody(name, nodeExecPath, entryPoint, relDbPath)
+    : "";
   return {
     startMarker: SYNC_START_MARKER,
     endMarker: SYNC_END_MARKER,
@@ -128,7 +274,7 @@ function makeHookSpec(name: SyncHookName, nodeExecPath?: string, entryPoint?: st
     eolMode: "lf",
     errorPrefix: "megamemory sync",
     foreignShError: `megamemory sync: чужой ${name} должен иметь POSIX sh shebang с LF, без BOM; файл не изменён.`,
-    validateBody: (normalized) => (isCheckout ? checkoutPattern.test(normalized) : singleLinePattern.test(normalized)),
+    validateBody: (normalized) => parseManagedHookBody(normalized, isCheckout) !== null,
   };
 }
 
@@ -160,17 +306,22 @@ function isIgnoredByGit(repoRoot: string, relPath: string): boolean {
   throw new Error(`megamemory sync: ошибка git check-ignore (${relPath}): ${res.stderr.trim()}`);
 }
 
-function verifyGitIgnoreRules(repoRoot: string): void {
-  const sharedIgnored = isIgnoredByGit(repoRoot, ".megamemory/shared.db");
-  const liveIgnored = isIgnoredByGit(repoRoot, ".megamemory/knowledge.db");
-  const baseIgnored = isIgnoredByGit(repoRoot, ".megamemory/base.db");
-  const backupIgnored = isIgnoredByGit(repoRoot, ".megamemory/backups/pre-sync-check.db");
+function verifyGitIgnoreRules(repoRoot: string, relDir: string, liveFileName: string): void {
+  const sharedRel = `${relDir}/shared.db`;
+  const liveRel = `${relDir}/${liveFileName}`;
+  const baseRel = `${relDir}/base.db`;
+  const backupRel = `${relDir}/backups/pre-sync-check.db`;
+
+  const sharedIgnored = isIgnoredByGit(repoRoot, sharedRel);
+  const liveIgnored = isIgnoredByGit(repoRoot, liveRel);
+  const baseIgnored = isIgnoredByGit(repoRoot, baseRel);
+  const backupIgnored = isIgnoredByGit(repoRoot, backupRel);
 
   const problems: string[] = [];
-  if (sharedIgnored) problems.push(".megamemory/shared.db игнорируется (должен отслеживаться git)");
-  if (!liveIgnored) problems.push(".megamemory/knowledge.db не игнорируется");
-  if (!baseIgnored) problems.push(".megamemory/base.db не игнорируется");
-  if (!backupIgnored) problems.push(".megamemory/backups/ не игнорируется");
+  if (sharedIgnored) problems.push(`${sharedRel} игнорируется (должен отслеживаться git)`);
+  if (!liveIgnored) problems.push(`${liveRel} не игнорируется`);
+  if (!baseIgnored) problems.push(`${baseRel} не игнорируется`);
+  if (!backupIgnored) problems.push(`${relDir}/backups/ не игнорируется`);
 
   if (problems.length > 0) {
     throw new Error(
@@ -184,11 +335,17 @@ function verifyGitIgnoreRules(repoRoot: string): void {
  * Initialize git-sync in a repository: `.gitignore`/`.gitattributes` blocks, three git hooks,
  * and an initial `shared.db` snapshot when absent and the live database exists.
  * @param options Init options.
- * @returns Summary of installed blocks, hooks, and snapshot action.
+ * @returns Summary of installed/updated blocks, hooks, and snapshot action.
  */
 export function syncInit(options: SyncInitOptions): SyncInitResult {
-  const repoDir = path.resolve(options.repoPath);
-  const root = runGit(repoDir, ["rev-parse", "--show-toplevel"])!;
+  const livePath = options.dbPath
+    ? path.resolve(options.dbPath)
+    : path.join(path.resolve(options.repoPath ?? process.cwd()), ".megamemory", "knowledge.db");
+
+  const repoProbeDir = options.repoPath
+    ? nearestExistingDir(options.repoPath)
+    : nearestExistingDir(path.dirname(livePath));
+  const root = runGit(repoProbeDir, ["rev-parse", "--show-toplevel"])!;
   const nodeExec = options.nodeExecPath ?? process.execPath;
   const entry = resolveSyncEntryPoint(options.entryPoint);
 
@@ -199,6 +356,24 @@ export function syncInit(options: SyncInitOptions): SyncInitResult {
     );
   }
 
+  // S4d / S4e #3 Check 1: DB directory must lie inside the repository working tree (and not be the root itself).
+  const dbDir = path.dirname(livePath);
+  const relDir = relativeInsideRoot(root, dbDir);
+  if (relDir === null) {
+    throw new Error(
+      `megamemory sync init: каталог базы (${dbDir}) находится вне рабочего дерева git (${root}). `
+      + "Снимок shared.db невозможно отследить в этом репозитории; ничего не изменено.",
+    );
+  }
+  if (relDir === "" || relDir === ".") {
+    throw new Error(
+      `megamemory sync init: база не может лежать прямо в корне репозитория (${root}). `
+      + "Размести её в подкаталоге (например, .megamemory/knowledge.db); ничего не изменено.",
+    );
+  }
+  const liveFileName = path.basename(livePath);
+  const relDbPath = `${relDir}/${liveFileName}`;
+
   const hooksPathConfig = runGit(root, ["config", "--get", "core.hooksPath"], true);
   const hookPaths: Record<SyncHookName, string> = {
     "post-merge": resolveValidatedHookPath(root, "post-merge"),
@@ -206,37 +381,53 @@ export function syncInit(options: SyncInitOptions): SyncInitResult {
     "post-checkout": resolveValidatedHookPath(root, "post-checkout"),
   };
 
-  // Pre-validate all target files before writing anything so a failure leaves the repo untouched.
-  const gitignorePath = path.join(root, ".gitignore");
-  const gitattributesPath = path.join(root, ".gitattributes");
-  checkSafeFilePath(gitignorePath, "megamemory sync");
-  checkSafeFilePath(gitattributesPath, "megamemory sync");
-
+  // S4d / S4e #3 Check 2: refuse if any of the 3 hook files is tracked by git (e.g. husky).
   for (const name of HOOK_NAMES) {
-    const spec = makeHookSpec(name, nodeExec, entry);
-    const p = hookPaths[name];
-    const st = checkSafeFilePath(p, "megamemory sync");
-    const bytes = st ? fs.readFileSync(p) : Buffer.alloc(0);
-    const existing = readBlock(bytes, spec);
-    if (!existing) {
-      checkForeignSh(bytes, spec.foreignShError);
+    if (isTrackedByGit(root, hookPaths[name])) {
+      throw new Error(
+        `megamemory sync init: файл хука ${name} (${hookPaths[name]}) отслеживается git (например, husky). `
+        + "Запечённые пути машинозависимы и не должны коммититься; ничего не изменено.",
+      );
     }
   }
 
-  const gitignoreRes = upsertBlock(gitignorePath, GITIGNORE_SPEC);
-  verifyGitIgnoreRules(root);
-  const gitattributesRes = upsertBlock(gitattributesPath, GITATTRIBUTES_SPEC);
+  const gitignorePath = path.join(root, ".gitignore");
+  const gitattributesPath = path.join(root, ".gitattributes");
+  const gitignoreSpec = buildGitignoreSpec(relDir);
+  const gitattributesSpec = buildGitattributesSpec(relDir);
 
-  const hooksResult = {} as Record<SyncHookName, { path: string; status: "installed" | "already_present" }>;
+  // Pre-validate all target files (including .gitignore and .gitattributes) before any write (P2-5).
+  validateBlockTarget(gitignorePath, gitignoreSpec);
+  validateBlockTarget(gitattributesPath, gitattributesSpec);
   for (const name of HOOK_NAMES) {
-    const spec = makeHookSpec(name, nodeExec, entry);
+    const spec = makeHookSpec(name, nodeExec, entry, relDbPath);
+    validateBlockTarget(hookPaths[name], spec);
+  }
+
+  // Snapshot original .gitignore so a failed verifyGitIgnoreRules rolls it back cleanly (P2-5).
+  const gitignoreExisted = fs.existsSync(gitignorePath);
+  const gitignoreOriginal = gitignoreExisted ? fs.readFileSync(gitignorePath) : null;
+  const gitignoreRes = upsertBlock(gitignorePath, gitignoreSpec);
+  try {
+    verifyGitIgnoreRules(root, relDir, liveFileName);
+  } catch (err) {
+    if (gitignoreExisted && gitignoreOriginal !== null) {
+      fs.writeFileSync(gitignorePath, gitignoreOriginal);
+    } else if (!gitignoreExisted && fs.existsSync(gitignorePath)) {
+      fs.unlinkSync(gitignorePath);
+    }
+    throw err;
+  }
+
+  const gitattributesRes = upsertBlock(gitattributesPath, gitattributesSpec);
+
+  const hooksResult = {} as Record<SyncHookName, { path: string; status: "installed" | "updated" | "already_present" }>;
+  for (const name of HOOK_NAMES) {
+    const spec = makeHookSpec(name, nodeExec, entry, relDbPath);
     const res = upsertBlock(hookPaths[name], spec);
     hooksResult[name] = { path: hookPaths[name], status: res.status };
   }
 
-  const livePath = options.dbPath
-    ? path.resolve(options.dbPath)
-    : path.join(root, ".megamemory", "knowledge.db");
   const paths = resolveSyncPaths(livePath);
 
   let snapshotAction: SyncInitResult["snapshotAction"];
@@ -251,6 +442,8 @@ export function syncInit(options: SyncInitOptions): SyncInitResult {
 
   return {
     repoRoot: root,
+    relDir,
+    relDbPath,
     hooksDirNote: hooksPathConfig === undefined ? "не задан (Git default)" : JSON.stringify(hooksPathConfig),
     hooks: hooksResult,
     gitignoreStatus: gitignoreRes.status,
@@ -266,7 +459,7 @@ export function syncInit(options: SyncInitOptions): SyncInitResult {
  * @returns Summary of removed items.
  */
 export function syncUninstall(repoPath: string): SyncUninstallResult {
-  const repoDir = path.resolve(repoPath);
+  const repoDir = nearestExistingDir(repoPath);
   const root = runGit(repoDir, ["rev-parse", "--show-toplevel"])!;
 
   const hooks = {} as Record<SyncHookName, "removed" | "absent">;
@@ -276,8 +469,8 @@ export function syncUninstall(repoPath: string): SyncUninstallResult {
     hooks[name] = res.status;
   }
 
-  const gitignoreRes = removeBlock(path.join(root, ".gitignore"), GITIGNORE_SPEC);
-  const gitattributesRes = removeBlock(path.join(root, ".gitattributes"), GITATTRIBUTES_SPEC);
+  const gitignoreRes = removeBlock(path.join(root, ".gitignore"), buildGitignoreSpec());
+  const gitattributesRes = removeBlock(path.join(root, ".gitattributes"), buildGitattributesSpec());
 
   return {
     repoRoot: root,
@@ -288,14 +481,14 @@ export function syncUninstall(repoPath: string): SyncUninstallResult {
 }
 
 /**
- * Read-only inspection of sync hooks and repository managed blocks for `megamemory sync status`.
+ * Read-only inspection of sync hooks, baked paths, and repository managed blocks for `megamemory sync status`.
  * @param repoPath Path inside the git repository.
  * @returns Inspection result without modifying any file.
  */
 export function inspectSyncHooks(repoPath: string): SyncHooksInspection {
   let root: string | undefined;
   try {
-    root = runGit(path.resolve(repoPath), ["rev-parse", "--show-toplevel"]);
+    root = runGit(nearestExistingDir(repoPath), ["rev-parse", "--show-toplevel"]);
   } catch {
     return { inRepo: false, hooks: {}, gitignoreBlock: false, gitattributesBlock: false };
   }
@@ -311,10 +504,29 @@ export function inspectSyncHooks(repoPath: string): SyncHooksInspection {
       const st = checkSafeFilePath(hookPath, "megamemory sync");
       const bytes = st ? fs.readFileSync(hookPath) : Buffer.alloc(0);
       const block = readBlock(bytes, makeHookSpec(name));
+      if (!block) {
+        hooks[name] = {
+          path: hookPath,
+          installed: false,
+          executable: st ? (st.mode & 0o111) !== 0 : false,
+        };
+        continue;
+      }
+      const parsed = parseManagedHookBody(block.body, name === "post-checkout");
+      const bakedNode = parsed?.node;
+      const bakedEntry = parsed?.entry;
+      const bakedDb = parsed?.db;
       hooks[name] = {
         path: hookPath,
-        installed: block !== undefined,
+        installed: true,
         executable: st ? (st.mode & 0o111) !== 0 : false,
+        outdated: parsed?.format === "legacy",
+        bakedNode,
+        bakedEntry,
+        bakedDb,
+        missingNode: bakedNode ? !fs.existsSync(bakedNode) : undefined,
+        missingEntry: bakedEntry ? !fs.existsSync(bakedEntry) : undefined,
+        missingDb: bakedDb ? !fs.existsSync(path.resolve(root, bakedDb)) : undefined,
       };
     } catch {
       hooks[name] = { path: name, installed: false, executable: false };
@@ -324,7 +536,7 @@ export function inspectSyncHooks(repoPath: string): SyncHooksInspection {
   let gitignoreBlock = false;
   try {
     const gi = path.join(root, ".gitignore");
-    if (fs.existsSync(gi)) gitignoreBlock = readBlock(fs.readFileSync(gi), GITIGNORE_SPEC) !== undefined;
+    if (fs.existsSync(gi)) gitignoreBlock = readBlock(fs.readFileSync(gi), buildGitignoreSpec()) !== undefined;
   } catch {
     gitignoreBlock = false;
   }
@@ -332,7 +544,7 @@ export function inspectSyncHooks(repoPath: string): SyncHooksInspection {
   let gitattributesBlock = false;
   try {
     const ga = path.join(root, ".gitattributes");
-    if (fs.existsSync(ga)) gitattributesBlock = readBlock(fs.readFileSync(ga), GITATTRIBUTES_SPEC) !== undefined;
+    if (fs.existsSync(ga)) gitattributesBlock = readBlock(fs.readFileSync(ga), buildGitattributesSpec()) !== undefined;
   } catch {
     gitattributesBlock = false;
   }

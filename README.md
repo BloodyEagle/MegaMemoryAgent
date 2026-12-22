@@ -952,14 +952,29 @@ megamemory sync pull                 # creates live DB if missing and applies sh
   right after `sync push` so `base.db` and the committed snapshot stay aligned.
 - **Automatic `pull` on git updates.** `sync init` installs POSIX sh hooks
   (`post-merge`, `post-rewrite`, `post-checkout` on branch switch) that run
-  `megamemory sync pull --quiet`. Incoming knowledge tables are applied into
-  `.megamemory/knowledge.db` in place inside one `BEGIN IMMEDIATE` transaction:
-  the running MCP server keeps working and sees new nodes without restart, and
-  local `meta`/`timeline`/`usage` tables are untouched. The hook always exits 0
-  so a sync failure never breaks `git pull`; manual `megamemory sync pull`
-  behaves identically.
+  `megamemory sync pull --quiet --db "<rel-db>"` after checking that the baked
+  `node` executable and CLI entry point still exist. Incoming knowledge tables
+  are applied into the live database in place inside one `BEGIN IMMEDIATE`
+  transaction: the running MCP server keeps working and sees new nodes without
+  restart, and local `meta`/`timeline`/`usage` tables are untouched. The hook
+  always exits 0 so a sync failure never breaks `git pull`; manual
+  `megamemory sync pull` behaves identically. If `node` is upgraded (e.g. via
+  nvm) or the package is reinstalled / an npx cache is cleared, the hook prints
+  a hint (and `sync status` warns); re-running `megamemory sync init` refreshes
+  the baked paths in place.
+- **Monorepo subprojects & safety guards.** Running `sync init` inside a
+  monorepo subdirectory (or with `--db` / `MEGAMEMORY_DB_PATH` pointing to a
+  subproject) prefixes `.gitignore`/`.gitattributes` rules with `<rel>/` and
+  bakes `--db "<rel>/.megamemory/knowledge.db"` into the hooks so `git pull`
+  from the repo root updates that subproject's database without touching any
+  other database. Before writing anything, `sync init` refuses (exit 1, no
+  files modified) if the database directory lies outside the git working tree
+  (where `shared.db` cannot be tracked) or if any of the three hook files is
+  tracked by git (such as `.husky/` via `core.hooksPath`, because baked
+  machine paths must not be committed).
 - **Inspecting and removing.** `megamemory sync status [--repo PATH]` reports
-  paths, git state of `shared.db`, hook status, and divergence (read-only).
+  paths, git state of `shared.db`, hook status (including missing baked
+  `node`/`entry`/`db` paths), and divergence (read-only).
   `megamemory sync uninstall [--repo PATH]` removes only the managed blocks and
   hook files created by `sync init`, leaving all database files intact.
 - **Resolving a git conflict on `shared.db`.** If `git merge` or `git rebase`
@@ -969,10 +984,11 @@ megamemory sync pull                 # creates live DB if missing and applies sh
   megamemory sync pull --resolve-conflict
   ```
 
-  It reads index stages `:2:` and `:3:`, identifies the remote stage by
-  comparing against `base.db` (works in both merge and rebase), merges into the
-  live database, updates `shared.db`, and prints the next git command
-  (`git add .megamemory/shared.db`, then `git commit` or `git rebase --continue`)
+  It reads index stages `:1:`, `:2:`, and `:3:`, identifies the remote stage by
+  comparing `:2:`/`:3:` against `base.db` (works in both merge and rebase),
+  uses `:1:` as the 3-way ancestor (or 2-way if absent) to merge into the live
+  database, updates `shared.db`, and prints the next git command
+  (`git add <rel>/shared.db`, then `git commit` or `git rebase --continue`)
   without modifying the git index itself. If neither stage matches `base.db`,
   it exits with code 1 and prints manual recovery steps. Use
   `megamemory sync pull --adopt-base` to reset `base.db` to the current

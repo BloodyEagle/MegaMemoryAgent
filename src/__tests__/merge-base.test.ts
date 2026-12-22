@@ -699,4 +699,57 @@ describe("MergeEngine 3-way (--base, Plan 44 S1)", () => {
       out.close();
     }
   });
+
+  it("16. P3-4: when remote updates edge rationale and reconfirms, no stray dead: baseline row is left behind", () => {
+    const base = createDb("p34-base.db");
+    insertNode(base.db, "dec", { kind: "decision", summary: "Decision" });
+    insertNode(base.db, "sup", { kind: "feature", summary: "Support" });
+    base.db.insertEdge({ from_id: "dec", to_id: "sup", relation: "informed_by", description: "old rationale" });
+
+    const t0 = provenanceTrace(base.db, { node_id: "dec" });
+    const s0 = t0.supports![0];
+    confirmSupports(base.db, {
+      decision_id: "dec",
+      expected_claim_digest: t0.current_digests!.claim,
+      items: [{
+        support_id: s0.support_id,
+        expected_claim_digest: s0.claim_digest!,
+        expected_status_digest: s0.status_digest!,
+        expected_edge_digest: s0.edge_digest,
+      }],
+    });
+    base.db.close();
+
+    const leftPath = copyDb(base.filePath, "p34-left.db");
+    const rightPath = copyDb(base.filePath, "p34-right.db");
+
+    // Remote edits edge rationale AND reconfirms it
+    const right = new KnowledgeDB(rightPath);
+    right.execSqlRun("UPDATE edges SET description = ? WHERE from_id = 'dec' AND to_id = 'sup'", "new rationale");
+    const t1 = provenanceTrace(right, { node_id: "dec" });
+    const s1 = t1.supports![0];
+    confirmSupports(right, {
+      decision_id: "dec",
+      expected_claim_digest: t1.current_digests!.claim,
+      items: [{
+        support_id: s1.support_id,
+        expected_claim_digest: s1.claim_digest!,
+        expected_status_digest: s1.status_digest!,
+        expected_edge_digest: s1.edge_digest,
+      }],
+    });
+    right.close();
+
+    const outPath = dbPath("p34-out.db");
+    new MergeEngine().merge(leftPath, rightPath, outPath, { base: base.filePath });
+
+    const out = new KnowledgeDB(outPath);
+    try {
+      const deadRows = out.execSqlAll("SELECT edge_key FROM support_baselines WHERE edge_key LIKE 'dead:%'");
+      expect(deadRows).toHaveLength(0);
+      expect(provenanceTrace(out, { node_id: "dec" }).support_check?.state).toBe("unchanged");
+    } finally {
+      out.close();
+    }
+  });
 });

@@ -79,20 +79,30 @@ export async function runSync(args: string[]): Promise<void> {
   const parsed = parseSyncArgs(args);
 
   if (parsed.subcommand === "init") {
-    const repoPath = parsed.repo ? path.resolve(parsed.repo) : process.cwd();
+    // S4e #2: resolve live DB through the standard resolver (--db -> MEGAMEMORY_DB_PATH -> cwd),
+    // unless --repo was passed without --db/env (in which case default to <repo>/.megamemory/knowledge.db).
     const explicitDb = valueFlag(args, "--db");
-    const dbPath = explicitDb ? resolveDbPath(args, { allowCreate: true }) : undefined;
+    const envDb = process.env.MEGAMEMORY_DB_PATH?.trim();
+    const dbPath = !explicitDb && !envDb && parsed.repo
+      ? path.join(path.resolve(parsed.repo), ".megamemory", "knowledge.db")
+      : resolveDbPath(args, { allowCreate: true });
+    const repoPath = parsed.repo ? path.resolve(parsed.repo) : undefined;
     const res = syncInit({ repoPath, dbPath });
+    const statusLabel = (s: "installed" | "updated" | "already_present"): string =>
+      s === "installed" ? "блок добавлен" : s === "updated" ? "блок обновлён" : "уже настроен";
+    const hookStatusLabel = (s: "installed" | "updated" | "already_present"): string =>
+      s === "installed" ? "установлен" : s === "updated" ? "обновлён" : "уже установлен";
     console.log(`Репозиторий: ${res.repoRoot}`);
+    console.log(`База (rel):  ${res.relDbPath}`);
     console.log(`core.hooksPath: ${res.hooksDirNote}`);
-    console.log(`.gitignore: ${res.gitignoreStatus === "installed" ? "блок добавлен" : "уже настроен"}`);
-    console.log(`.gitattributes: ${res.gitattributesStatus === "installed" ? "блок добавлен" : "уже настроен"}`);
+    console.log(`.gitignore: ${statusLabel(res.gitignoreStatus)}`);
+    console.log(`.gitattributes: ${statusLabel(res.gitattributesStatus)}`);
     for (const [name, info] of Object.entries(res.hooks)) {
-      console.log(`Хук ${name}: ${info.status === "installed" ? "установлен" : "уже установлен"} (${info.path})`);
+      console.log(`Хук ${name}: ${hookStatusLabel(info.status)} (${info.path})`);
     }
     if (res.snapshotAction === "created") {
       console.log(`Создан первый снимок: ${res.sharedPath}`);
-      console.log("Закоммить .gitignore, .gitattributes и .megamemory/shared.db.");
+      console.log(`Закоммить .gitignore, .gitattributes и ${res.relDir}/shared.db.`);
     } else if (res.snapshotAction === "existing_shared") {
       console.log(`Снимок ${res.sharedPath} уже существует (не перезаписан) — выполни megamemory sync pull.`);
     } else {
@@ -159,7 +169,9 @@ export async function runSync(args: string[]): Promise<void> {
     }
     if (res.action === "dry_run" && res.plan) {
       console.log("megamemory sync pull --dry-run (ничего не записано):");
-      console.log(`  строк к вставке: ${res.plan.inserted}, обновлению: ${res.plan.updated}, удалению: ${res.plan.deleted}`);
+      console.log(`  узлы:  +${res.plan.nodesInserted} ~${res.plan.nodesUpdated} -${res.plan.nodesDeleted}`);
+      console.log(`  рёбра: +${res.plan.edgesInserted} ~${res.plan.edgesUpdated} -${res.plan.edgesDeleted}`);
+      console.log(`  всего строк к вставке: ${res.plan.inserted}, обновлению: ${res.plan.updated}, удалению: ${res.plan.deleted}`);
       console.log(`  разрешено по base: ${res.plan.resolvedByBase}, защищённых tombstone: ${res.plan.protectedTombstones}`);
       console.log(`  конфликтов узлов: ${res.plan.conceptConflicts}, конфликтов рёбер: ${res.plan.edgeConflicts}`);
       return;
@@ -204,7 +216,7 @@ export async function runSync(args: string[]): Promise<void> {
       return;
     }
     console.log(`megamemory sync push: снимок опубликован в ${res.sharedPath} (узлов: ${res.nodeCount}, рёбер: ${res.edgeCount}).`);
-    console.log("Закоммить .megamemory/shared.db сразу после sync push.");
+    console.log(`Закоммить ${path.relative(process.cwd(), res.sharedPath).split(path.sep).join("/") || res.sharedPath} сразу после sync push.`);
     return;
   }
 
@@ -220,11 +232,26 @@ export async function runSync(args: string[]): Promise<void> {
     console.log("Git:         не git-репозиторий");
   }
   if (hooks.inRepo) {
-    const hookSummary = (["post-merge", "post-rewrite", "post-checkout"] as const)
+    const hookNames = ["post-merge", "post-rewrite", "post-checkout"] as const;
+    const hookSummary = hookNames
       .map((name) => `${name}=${hooks.hooks[name]?.installed ? "ok" : "нет"}`)
       .join(", ");
     console.log(`Хуки:        ${hookSummary}`);
     console.log(`Блоки:       .gitignore=${hooks.gitignoreBlock ? "ok" : "нет"}, .gitattributes=${hooks.gitattributesBlock ? "ok" : "нет"}`);
+
+    // S4d / S4e #5: warn when baked hook paths are missing or the hook block is outdated.
+    const hookWarnings: string[] = [];
+    for (const name of hookNames) {
+      const h = hooks.hooks[name];
+      if (!h?.installed) continue;
+      if (h.outdated) hookWarnings.push(`${name}: устаревший блок хука`);
+      if (h.missingNode) hookWarnings.push(`${name}: не найден node (${h.bakedNode})`);
+      if (h.missingEntry) hookWarnings.push(`${name}: не найден entry (${h.bakedEntry})`);
+      if (h.missingDb) hookWarnings.push(`${name}: не найдена база (${h.bakedDb})`);
+    }
+    if (hookWarnings.length > 0) {
+      console.log(`Предупреждение хуков: ${hookWarnings.join("; ")} — повтори megamemory sync init.`);
+    }
   }
   if (report.localVsBase) {
     const d = report.localVsBase;

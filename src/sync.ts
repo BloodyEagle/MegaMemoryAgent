@@ -52,6 +52,12 @@ export interface SyncPullResult {
     inserted: number;
     updated: number;
     deleted: number;
+    nodesInserted: number;
+    nodesUpdated: number;
+    nodesDeleted: number;
+    edgesInserted: number;
+    edgesUpdated: number;
+    edgesDeleted: number;
     conceptConflicts: number;
     edgeConflicts: number;
     resolvedByBase: number;
@@ -381,10 +387,26 @@ function findHardDeletedInShared(livePath: string, basePath: string, sharedPath:
   }
 }
 
-function computeApplyPlanCounts(live: KnowledgeDB, merged: KnowledgeDB): { inserted: number; updated: number; deleted: number } {
+function computeApplyPlanCounts(live: KnowledgeDB, merged: KnowledgeDB): {
+  inserted: number;
+  updated: number;
+  deleted: number;
+  nodesInserted: number;
+  nodesUpdated: number;
+  nodesDeleted: number;
+  edgesInserted: number;
+  edgesUpdated: number;
+  edgesDeleted: number;
+} {
   let inserted = 0;
   let updated = 0;
   let deleted = 0;
+  let nodesInserted = 0;
+  let nodesUpdated = 0;
+  let nodesDeleted = 0;
+  let edgesInserted = 0;
+  let edgesUpdated = 0;
+  let edgesDeleted = 0;
   for (const table of KNOWLEDGE_TABLES) {
     const liveExists = live.execSqlFirst(
       "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = ?",
@@ -412,16 +434,41 @@ function computeApplyPlanCounts(live: KnowledgeDB, merged: KnowledgeDB): { inser
     liveRows.forEach((r, i) => liveMap.set(keyOf(r, i), r));
     mergedRows.forEach((r, i) => mergedMap.set(keyOf(r, i), r));
 
+    let tIns = 0;
+    let tUpd = 0;
+    let tDel = 0;
     for (const [k, row] of mergedMap) {
       const prev = liveMap.get(k);
-      if (!prev) inserted++;
-      else if (!rowsEqual(prev, row, cols)) updated++;
+      if (!prev) tIns++;
+      else if (!rowsEqual(prev, row, cols)) tUpd++;
     }
     for (const k of liveMap.keys()) {
-      if (!mergedMap.has(k)) deleted++;
+      if (!mergedMap.has(k)) tDel++;
+    }
+    inserted += tIns;
+    updated += tUpd;
+    deleted += tDel;
+    if (table === "nodes") {
+      nodesInserted = tIns;
+      nodesUpdated = tUpd;
+      nodesDeleted = tDel;
+    } else if (table === "edges") {
+      edgesInserted = tIns;
+      edgesUpdated = tUpd;
+      edgesDeleted = tDel;
     }
   }
-  return { inserted, updated, deleted };
+  return {
+    inserted,
+    updated,
+    deleted,
+    nodesInserted,
+    nodesUpdated,
+    nodesDeleted,
+    edgesInserted,
+    edgesUpdated,
+    edgesDeleted,
+  };
 }
 
 function runGitText(cwd: string, args: string[]): { status: number; stdout: string; stderr: string } {
