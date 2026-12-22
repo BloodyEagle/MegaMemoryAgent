@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Per-project git hook management across four groups — `save` (`pre-commit` auto-snapshot and
+  stage of `shared.db`), `merge` (`post-merge`, `post-rewrite`, `post-checkout` quiet `sync pull`),
+  `push` (`pre-push` read-only gate blocking push on uncommitted `shared.db` or unpublished live
+  changes), and `commit-msg` (`memory:` line gate) — plus aliases `sync` (`save,merge,push`) and
+  `all` (`save,merge,push,commit-msg`), controlled via `megamemory hooks enable|disable|status`
+  and `megamemory sync init --hooks [TARGETS]`.
+- Local git-ignored per-project hook configuration in `<dbDir>/megamemory.config.json` under the
+  `"hooks"` section (`save`, `merge`, `push`, `commit_msg`, all `false` by default; preserves
+  sibling `provenance`/`dedupe`/`expiry` settings), checked by the internal
+  `megamemory sync hook-run <save|merge|push> --db <path>` runner for double-lock disable safety.
+- Project-scoped managed block markers (`# >>> megamemory:hook:<group>:<relDir>` in `.git/hooks/*`
+  and `# >>> megamemory:sync:<relDir>` in `.gitignore`/`.gitattributes`) so multiple monorepo
+  subprojects can toggle hooks independently in one repository, plus seamless detection, migration,
+  and cleanup of legacy `v2.16.0` `# >>> megamemory:sync` blocks.
+
+### Behaviour changes
+
+- All git hooks are now **disabled by default** in every project: `megamemory sync init` without
+  `--hooks` configures `.gitignore`/`.gitattributes` and the initial `shared.db` without
+  installing git hooks (re-running `sync init` refreshes baked paths only for groups already
+  enabled in `megamemory.config.json`; pass `--hooks` / `--hooks=save,merge,push` to enable or
+  `--hooks=none` to disable).
+
 ## 2.16.0 (2026-12-22)
 
 ### Added
