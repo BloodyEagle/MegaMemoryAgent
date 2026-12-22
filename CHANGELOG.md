@@ -5,9 +5,11 @@
 ### Added
 
 - `megamemory sync init|pull|push|status|uninstall` for syncing per-project knowledge graphs across
-  git branches and machines via a tracked `.megamemory/shared.db` snapshot (`VACUUM INTO` without
-  `timeline`/`usage`), a git-ignored `.megamemory/base.db` 3-way ancestor, and cross-platform POSIX
-  sh hooks (`post-merge`, `post-rewrite`, `post-checkout`).
+  git branches and machines (including monorepo subprojects via relative `<rel>/` rules and explicit
+  `--db "<rel-db>"` in hooks) via a tracked `shared.db` snapshot (`VACUUM INTO` without
+  `timeline`/`usage`), a git-ignored `base.db` 3-way ancestor, and cross-platform POSIX sh hooks
+  (`post-merge`, `post-rewrite`, `post-checkout`) with baked-path checks, refusal for DBs outside
+  the git working tree or git-tracked hooks (e.g. husky), and in-place refresh on repeat `sync init`.
 - In-place live application (`sync pull`) inside a single `BEGIN IMMEDIATE` transaction with
   pre-sync backups (`.megamemory/backups/pre-sync-*.db`, last 5 kept), preserving local
   `meta`/`timeline`/`usage` and updating `nodes_vec` only for changed nodes via generation CAS —

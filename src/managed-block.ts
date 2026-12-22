@@ -9,6 +9,8 @@ export interface ManagedBlock {
   end: number;
   origin: ManagedBlockOrigin;
   eol: ManagedBlockEol;
+  /** Normalized LF body inside the block (without markers, origin line, or trailing newline). */
+  body: string;
 }
 
 export interface ManagedBlockSpec {
@@ -33,7 +35,7 @@ export interface ManagedBlockSpec {
 }
 
 export interface UpsertBlockResult {
-  status: "installed" | "already_present";
+  status: "installed" | "updated" | "already_present";
   origin: ManagedBlockOrigin;
   hadForeignBytes: boolean;
   eol: ManagedBlockEol;
@@ -131,6 +133,25 @@ function checkForeignText(bytes: Buffer, eolMode: "lf" | "preserve", errorPrefix
 }
 
 /**
+ * Pre-validate a target file before writing: verifies safe path, existing block integrity,
+ * and foreign file format (POSIX sh or text BOM/CR rules) without modifying the file.
+ * @param filePath Absolute path to the target file.
+ * @param spec Managed block specification.
+ */
+export function validateBlockTarget(filePath: string, spec: ManagedBlockSpec): void {
+  const prefix = spec.errorPrefix ?? "megamemory";
+  const entry = checkSafeFilePath(filePath, prefix);
+  const bytes = entry ? fs.readFileSync(filePath) : Buffer.alloc(0);
+  const existing = readBlock(bytes, spec);
+  if (existing) return;
+  if (spec.executable) {
+    checkForeignSh(bytes, spec.foreignShError);
+  } else {
+    checkForeignText(bytes, spec.eolMode, prefix);
+  }
+}
+
+/**
  * Locate and validate a managed block inside raw file bytes.
  * @param bytes Raw file contents.
  * @param spec Managed block specification.
@@ -201,10 +222,11 @@ export function readBlock(bytes: Buffer, spec: ManagedBlockSpec): ManagedBlock |
   const origin = match[1] as ManagedBlockOrigin;
   const blockEnd = stop + endLen;
 
+  const rawBody = afterBegin.slice(match[0].length);
+  const normalizedBody = (eol === "\r\n" ? rawBody.replace(/\r\n/g, "\n") : rawBody).replace(/\n$/, "");
+
   if (spec.validateBody) {
-    const rawBody = afterBegin.slice(match[0].length);
-    const normalized = (eol === "\r\n" ? rawBody.replace(/\r\n/g, "\n") : rawBody).replace(/\n$/, "");
-    if (!spec.validateBody(normalized)) return fail();
+    if (!spec.validateBody(normalizedBody)) return fail();
   } else {
     const expected = Buffer.from(renderBlock(spec, origin, eol));
     if (!bytes.subarray(start, blockEnd).equals(expected)) return fail();
@@ -227,14 +249,15 @@ export function readBlock(bytes: Buffer, spec: ManagedBlockSpec): ManagedBlock |
     }
   }
 
-  return { start, end: blockEnd, origin, eol };
+  return { start, end: blockEnd, origin, eol, body: normalizedBody };
 }
 
 /**
- * Insert a managed block into a file if absent, preserving existing bytes and line endings.
+ * Insert a managed block into a file if absent, or update an outdated valid managed block in place,
+ * preserving existing bytes and line endings.
  * @param filePath Absolute path to the target file.
  * @param spec Managed block specification.
- * @returns Status indicating whether the block was installed or already present.
+ * @returns Status indicating whether the block was installed, updated, or already present.
  */
 export function upsertBlock(filePath: string, spec: ManagedBlockSpec): UpsertBlockResult {
   const prefix = spec.errorPrefix ?? "megamemory";
@@ -242,6 +265,20 @@ export function upsertBlock(filePath: string, spec: ManagedBlockSpec): UpsertBlo
   const bytes = entry ? fs.readFileSync(filePath) : Buffer.alloc(0);
   const existing = readBlock(bytes, spec);
   if (existing) {
+    const expected = Buffer.from(renderBlock(spec, existing.origin, existing.eol));
+    const currentSlice = bytes.subarray(existing.start, existing.end);
+    if (!currentSlice.equals(expected)) {
+      const updated = Buffer.concat([
+        bytes.subarray(0, existing.start),
+        expected,
+        bytes.subarray(existing.end),
+      ]);
+      fs.writeFileSync(filePath, updated);
+      if (spec.executable && entry) {
+        fs.chmodSync(filePath, entry.mode | 0o111);
+      }
+      return { status: "updated", origin: existing.origin, hadForeignBytes: existing.start > 0, eol: existing.eol };
+    }
     if (spec.executable && entry) {
       fs.chmodSync(filePath, entry.mode | 0o111);
     }

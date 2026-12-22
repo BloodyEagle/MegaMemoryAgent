@@ -976,6 +976,7 @@ export class MergeEngine {
 
     const outEdgeIdByEnds = new Map<string, number>();
     const edgeIdRemapping = new Map<string, number>(); // "side:srcEdgeId" → output rowid
+    const droppedByBaseEdges = new Set<string>(); // "side:srcEdgeId" excluded by 3-way edge resolution
     for (const [endsKey, group] of edgeGroups) {
       const isRemoved = (e: DeferredEdge) => e.removed_at !== null;
 
@@ -1003,6 +1004,11 @@ export class MergeEngine {
         const unchangedCopies = group.copies.filter((c) => matchesBaseCopy(c));
         if (changedCopies.length > 0 && unchangedCopies.length > 0) {
           activeCopies = changedCopies;
+          for (const uc of unchangedCopies) {
+            for (const src of uc._srcEdgeIds) {
+              droppedByBaseEdges.add(`${src.side}:${src.id}`);
+            }
+          }
           result.resolvedByBase = (result.resolvedByBase ?? 0) + 1;
         }
       }
@@ -1140,7 +1146,9 @@ export class MergeEngine {
       "left",
       idRemapping,
       edgeIdRemapping,
-      baseDb
+      baseDb,
+      droppedByBaseEdges,
+      rightDb
     );
     const carriedRight = this.carrySupportBaselines(
       rightDb,
@@ -1148,7 +1156,9 @@ export class MergeEngine {
       "right",
       idRemapping,
       edgeIdRemapping,
-      baseDb
+      baseDb,
+      droppedByBaseEdges,
+      leftDb
     );
     if (carriedLeft + carriedRight > 0) {
       result.baselinesCarried = carriedLeft + carriedRight;
@@ -1822,7 +1832,9 @@ export class MergeEngine {
     side: "left" | "right",
     idRemapping: Map<string, string>,
     edgeIdRemapping: Map<string, number>,
-    baseDb?: KnowledgeDB
+    baseDb?: KnowledgeDB,
+    droppedByBaseEdges?: Set<string>,
+    otherDb?: KnowledgeDB
   ): number {
     if (!sourceDb.hasSupportBaselinesTable() || !outputDb.hasSupportBaselinesTable()) {
       return 0;
@@ -1834,6 +1846,15 @@ export class MergeEngine {
         const arr = baseBaselinesByPair.get(key) ?? [];
         arr.push(br as unknown as Record<string, unknown>);
         baseBaselinesByPair.set(key, arr);
+      }
+    }
+    const otherSide: "left" | "right" = side === "left" ? "right" : "left";
+    const otherMappedPairs = new Set<string>();
+    if (droppedByBaseEdges && droppedByBaseEdges.size > 0 && otherDb && otherDb.hasSupportBaselinesTable()) {
+      for (const obr of otherDb.getAllSupportBaselines()) {
+        if (edgeIdRemapping.has(`${otherSide}:${obr.edge_key}`)) {
+          otherMappedPairs.add(`${stripMergeSuffix(obr.decision_id)}\0${stripMergeSuffix(obr.support_id)}`);
+        }
       }
     }
     const semanticCols = ["claim_digest", "status_digest", "edge_digest", "format_version", "superseded_at", "artifacts_digest"] as const;
@@ -1852,6 +1873,16 @@ export class MergeEngine {
       const decisionId = resolve(row.decision_id) ?? row.decision_id;
       const supportId = resolve(row.support_id) ?? row.support_id;
       const mappedEdge = edgeIdRemapping.get(`${side}:${row.edge_key}`);
+      // Plan 44 (P3-4): when this side's edge was superseded by 3-way resolution and
+      // the winning side carries a baseline for the same (decision, support) pair on
+      // the surviving edge, skip emitting a redundant `dead:` baseline + import revision.
+      if (
+        mappedEdge === undefined &&
+        droppedByBaseEdges?.has(`${side}:${row.edge_key}`) &&
+        otherMappedPairs.has(`${stripMergeSuffix(decisionId)}\0${stripMergeSuffix(supportId)}`)
+      ) {
+        continue;
+      }
       // F5: a row whose edge did not survive can never anchor a live edge —
       // keeping the raw source rowid would risk colliding with a NEW output
       // rowid (the first inserted edge becomes id 1 again), which would

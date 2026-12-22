@@ -5,7 +5,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { KnowledgeDB } from "../db.js";
 import { syncPush } from "../sync.js";
-import { resolveSyncEntryPoint, syncInit, syncUninstall } from "../sync-init.js";
+import { inspectSyncHooks, resolveSyncEntryPoint, syncInit, syncUninstall } from "../sync-init.js";
 import { cleanupDir } from "./helpers/cleanup.js";
 
 const tempDirs: string[] = [];
@@ -313,5 +313,163 @@ describe("sync init & uninstall (Plan 44 S4b-S4d)", () => {
     expect(fs.existsSync(dbPath)).toBe(true);
     expect(fs.existsSync(path.join(dir, ".megamemory", "shared.db"))).toBe(true);
     expect(readNodeSummaries(dbPath).get("keep-me")).toBe("safe");
+  });
+
+  it("12. monorepo subproject: init from subdir prefixes blocks and bakes --db <rel>/.megamemory/knowledge.db; root git pull updates subproject DB without touching root DB", () => {
+    const root = makeTempDir("mm-sync-mono-");
+    const bare = path.join(root, "remote.git");
+    const cloneA = path.join(root, "clone-a");
+    const cloneB = path.join(root, "clone-b");
+    git(root, ["init", "--bare", bare]);
+    git(root, ["clone", bare, cloneA]);
+    git(cloneA, ["config", "user.name", "A"]);
+    git(cloneA, ["config", "user.email", "a@local"]);
+    fs.mkdirSync(path.join(cloneA, "packages", "api"), { recursive: true });
+    fs.writeFileSync(path.join(cloneA, "packages", "api", "index.ts"), "export {};\n");
+    git(cloneA, ["add", "packages/api/index.ts"]);
+    git(cloneA, ["commit", "-m", "init monorepo"]);
+    git(cloneA, ["push", "-u", "origin", "HEAD"]);
+
+    git(root, ["clone", bare, cloneB]);
+    git(cloneB, ["config", "user.name", "B"]);
+    git(cloneB, ["config", "user.email", "b@local"]);
+
+    // Seed subproject DB on A and run syncInit targeting packages/api/.megamemory/knowledge.db
+    const subDbA = path.join(cloneA, "packages", "api", ".megamemory", "knowledge.db");
+    insertNode(subDbA, "api-node-1", "from api on A");
+    const initA = syncInit({ repoPath: path.join(cloneA, "packages", "api"), dbPath: subDbA });
+    expect(initA.relDir).toBe("packages/api/.megamemory");
+    expect(initA.relDbPath).toBe("packages/api/.megamemory/knowledge.db");
+
+    const giText = fs.readFileSync(path.join(cloneA, ".gitignore"), "utf8");
+    expect(giText).toContain("!packages/api/.megamemory/");
+    expect(giText).toContain("packages/api/.megamemory/*");
+    expect(giText).toContain("!packages/api/.megamemory/shared.db");
+    const gaText = fs.readFileSync(path.join(cloneA, ".gitattributes"), "utf8");
+    expect(gaText).toContain("packages/api/.megamemory/shared.db binary");
+    const hookText = fs.readFileSync(path.join(cloneA, ".git", "hooks", "post-merge"), "utf8");
+    expect(hookText).toContain('--db "packages/api/.megamemory/knowledge.db"');
+
+    git(cloneA, ["add", ".gitignore", ".gitattributes", "packages/api/.megamemory/shared.db"]);
+    git(cloneA, ["commit", "-m", "enable subproject sync"]);
+    git(cloneA, ["push"]);
+
+    // B clones, has an unrelated root DB, sets up sync for packages/api
+    git(cloneB, ["pull"]);
+    const rootDbB = path.join(cloneB, ".megamemory", "knowledge.db");
+    insertNode(rootDbB, "root-only", "must stay untouched");
+    const subDbB = path.join(cloneB, "packages", "api", ".megamemory", "knowledge.db");
+    syncInit({ repoPath: path.join(cloneB, "packages", "api"), dbPath: subDbB });
+
+    // A pushes a second node to subproject
+    insertNode(subDbA, "api-node-2", "second api node");
+    syncPush({ dbPath: subDbA });
+    git(cloneA, ["add", "packages/api/.megamemory/shared.db"]);
+    git(cloneA, ["commit", "-m", "api node 2"]);
+    git(cloneA, ["push"]);
+
+    // B runs git pull from the repo ROOT -> hook must update subDbB, NOT rootDbB
+    git(cloneB, ["pull"]);
+    const subMapB = readNodeSummaries(subDbB);
+    expect(subMapB.get("api-node-1")).toBe("from api on A");
+    expect(subMapB.get("api-node-2")).toBe("second api node");
+
+    const rootMapB = readNodeSummaries(rootDbB);
+    expect(rootMapB.get("root-only")).toBe("must stay untouched");
+    expect(rootMapB.has("api-node-1")).toBe(false);
+    expect(rootMapB.has("api-node-2")).toBe(false);
+  });
+
+  it("13. refuses when DB directory is outside the repository working tree without modifying anything", () => {
+    const repoDir = makeTempDir("mm-sync-out-repo-");
+    const externalDir = makeTempDir("mm-sync-out-db-");
+    initRepo(repoDir);
+    const outsideDb = path.join(externalDir, ".megamemory", "knowledge.db");
+    insertNode(outsideDb, "ext", "outside");
+
+    expect(() => syncInit({ repoPath: repoDir, dbPath: outsideDb })).toThrow(/вне рабочего дерева/);
+    expect(fs.existsSync(path.join(repoDir, ".gitignore"))).toBe(false);
+    expect(fs.existsSync(path.join(repoDir, ".gitattributes"))).toBe(false);
+    expect(fs.existsSync(path.join(repoDir, ".git", "hooks", "post-merge"))).toBe(false);
+  });
+
+  it("14. refuses when a hook file is tracked by git (e.g. .husky + core.hooksPath) without modifying anything", () => {
+    const dir = makeTempDir("mm-sync-husky-");
+    initRepo(dir);
+    const huskyDir = path.join(dir, ".husky");
+    fs.mkdirSync(huskyDir, { recursive: true });
+    const postMergePath = path.join(huskyDir, "post-merge");
+    const origHook = Buffer.from("#!/bin/sh\necho husky\n", "utf8");
+    fs.writeFileSync(postMergePath, origHook);
+    git(dir, ["add", ".husky/post-merge"]);
+    git(dir, ["commit", "-m", "add husky hook"]);
+    git(dir, ["config", "core.hooksPath", ".husky"]);
+
+    expect(() => syncInit({ repoPath: dir })).toThrow(/отслеживается git/);
+    expect(fs.readFileSync(postMergePath).equals(origHook)).toBe(true);
+    expect(fs.existsSync(path.join(dir, ".gitignore"))).toBe(false);
+  });
+
+  it("15. deleted baked entry after init -> git pull exits 0 with hint and inspectSyncHooks reports missingEntry", () => {
+    const { root, cloneA, cloneB } = setupTwoClonesWithHooks();
+    const realEntry = resolveSyncEntryPoint();
+    const ephemeralEntry = path.join(root, "ephemeral-entry.mjs");
+    const entryUrl = `file:///${realEntry.replace(/\\/g, "/")}`;
+    fs.writeFileSync(ephemeralEntry, `await import(${JSON.stringify(entryUrl)});\n`, "utf8");
+
+    syncInit({ repoPath: cloneB, entryPoint: ephemeralEntry });
+    // Remove the baked entry point (simulating npx cache cleanup / nvm switch)
+    fs.unlinkSync(ephemeralEntry);
+
+    const inspection = inspectSyncHooks(cloneB);
+    expect(inspection.hooks["post-merge"]?.installed).toBe(true);
+    expect(inspection.hooks["post-merge"]?.missingEntry).toBe(true);
+
+    const dbA = path.join(cloneA, ".megamemory", "knowledge.db");
+    insertNode(dbA, "after-delete", "new node");
+    syncPush({ dbPath: dbA });
+    git(cloneA, ["add", ".megamemory/shared.db"]);
+    git(cloneA, ["commit", "-m", "trigger pull"]);
+    git(cloneA, ["push"]);
+
+    const pullRes = git(cloneB, ["pull"], true);
+    expect(pullRes.status).toBe(0);
+    expect(pullRes.stderr).toContain("устарели запечённые пути");
+  });
+
+  it("16. repeat sync init upgrades legacy hook block and updates changed entry path; manual edits still fail; .gitignore rolls back on check-ignore failure", () => {
+    const dir = makeTempDir("mm-sync-upgrade-");
+    initRepo(dir);
+    const postMergePath = path.join(dir, ".git", "hooks", "post-merge");
+    const legacyHook =
+      "#!/bin/sh\n"
+      + "# >>> megamemory:sync (managed block — не править вручную)\n"
+      + "# megamemory:origin=created\n"
+      + '"/old/node" "/old/dist/index.js" sync pull --quiet < /dev/null || echo "megamemory: sync pull не удался — выполни megamemory sync pull" >&2\n'
+      + "# <<< megamemory:sync\n";
+    fs.writeFileSync(postMergePath, legacyHook, "utf8");
+
+    const beforeInspect = inspectSyncHooks(dir);
+    expect(beforeInspect.hooks["post-merge"]?.installed).toBe(true);
+    expect(beforeInspect.hooks["post-merge"]?.outdated).toBe(true);
+
+    const initRes = syncInit({ repoPath: dir });
+    expect(initRes.hooks["post-merge"].status).toBe("updated");
+    const upgradedText = fs.readFileSync(postMergePath, "utf8");
+    expect(upgradedText).toContain('if [ -x "');
+    expect(upgradedText).toContain('--db ".megamemory/knowledge.db"');
+
+    // Manual tampering inside the managed block must still be refused
+    fs.writeFileSync(postMergePath, upgradedText.replace("sync pull", "sync hacked"), "utf8");
+    expect(() => syncInit({ repoPath: dir })).toThrow(/managed block/);
+
+    // P2-5: BOM in .gitattributes refuses before modifying .gitignore
+    const bomDir = makeTempDir("mm-sync-p25-");
+    initRepo(bomDir);
+    const bomAttrs = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("*.bin binary\n")]);
+    fs.writeFileSync(path.join(bomDir, ".gitattributes"), bomAttrs);
+    expect(() => syncInit({ repoPath: bomDir })).toThrow(/BOM/);
+    expect(fs.existsSync(path.join(bomDir, ".gitignore"))).toBe(false);
+    expect(fs.readFileSync(path.join(bomDir, ".gitattributes")).equals(bomAttrs)).toBe(true);
   });
 });
