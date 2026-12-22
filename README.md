@@ -854,7 +854,7 @@ only by `task_add`.
 | Command | What it does |
 |---|---|
 | `megamemory install [--target kilo\|zcode]` | Configure an MCP client; Kilo: new JSONC/legacy configs with `--dry-run`/`--global`/`--link`; ZCode: global `config.json` + prompt hook with `--dry-run`/`--global`, `--uninstall` removes the hook only |
-| `megamemory hooks install\|uninstall\|status [--repo PATH]` | Manage an optional local `commit-msg` gate for the `memory:` line; current directory by default, no database or network |
+| `megamemory hooks enable\|disable\|status\|install\|uninstall [--repo PATH] [--db PATH]` | Manage per-project git hooks (`save`, `merge`, `push`, `commit-msg`, aliases `sync` and `all`), all disabled by default; `install`/`uninstall` keep the `commit-msg` shortcut (no database or network) |
 | `megamemory serve [--port N]` | Web explorer (graph, search, node cards, Tokens panel, consolidate tab). **Loopback only** (`127.0.0.1`, IPv6: `--host ::1`) — a local tool for a human, not a network service |
 | `megamemory migrate [--dry-run\|--apply]` | Upgrade raw upstream v1.6.2 or repair fork migration objects; dry-run uses a disposable coherent snapshot, apply backs up and writes |
 | `megamemory repair-ids [--dry-run\|--apply]` | Rebuild empty/trailing-slash and affected descendant IDs; dry-run uses a disposable snapshot, apply is atomic |
@@ -871,7 +871,7 @@ only by `task_add`.
 | `megamemory expire --scan [--json] [--repo PATH]` | Read-only review of expiry candidates; `--json` prints the versioned report for the `--report` apply path; `--scan --apply` is refused |
 | `megamemory telemetry-report [--file PATH] [--tariff-version VER] [--json]` | Offline aggregate of the local J0 telemetry JSONL (no database, no network): calls/outcomes, latency p50/p95, memory-write categories. Provider tokens and money appear only from actually supplied client usage — otherwise explicit `unavailable` (never zeros); see [docs/telemetry.md](docs/telemetry.md) |
 | `megamemory merge`, `conflicts`, `resolve` | Two-way (or 3-way with `--base`) merge of graphs across branches |
-| `megamemory sync init\|pull\|push\|status\|uninstall` | Sync the knowledge graph across git via tracked `.megamemory/shared.db` and 3-way in-place merge into the live database |
+| `megamemory sync init [--hooks ...]\|pull\|push\|status\|uninstall` | Sync the knowledge graph across git via tracked `.megamemory/shared.db` and 3-way in-place merge; `sync init` leaves git hooks disabled by default unless `--hooks` is passed |
 
 ### Merging two databases
 
@@ -931,52 +931,85 @@ files in the directory of `--db` (default `.megamemory/`):
 Before applying an incoming snapshot, `sync pull` also writes a pre-sync backup
 to `.megamemory/backups/pre-sync-<time>.db` (git-ignored, last 5 kept).
 
+**All git hooks are disabled by default.** `megamemory sync init` configures
+`.gitignore`/`.gitattributes` and creates the initial `shared.db`, without
+installing or enabling any git hooks unless you explicitly pass `--hooks` or
+already enabled them in this project's `.megamemory/megamemory.config.json`.
+
 **Workflow:**
 
 ```bash
-# 1. First contributor in the repository
-megamemory sync init [--repo PATH]   # managed blocks in .gitignore/.gitattributes, hooks, initial shared.db
+# 1. First contributor in the repository (manual mode — no git hooks installed)
+megamemory sync init [--repo PATH]   # managed blocks in .gitignore/.gitattributes, initial shared.db
 git add .gitignore .gitattributes .megamemory/shared.db
 git commit -m "chore: enable megamemory git sync"
 
-# 2. Before committing your knowledge changes
+# Optional: enable per-project git hooks in one step (or later via `megamemory hooks enable`)
+megamemory sync init --hooks save,merge,push   # same as --hooks or --hooks=all; --hooks=none disables all sync hooks
+
+# 2. Manual push before committing your knowledge changes (not needed if `save` hook is enabled)
 megamemory sync push [--dry-run]     # refuses if shared.db differs from base.db (run sync pull first)
 git add .megamemory/shared.db && git commit -m "chore: sync knowledge graph"
 
 # 3. Colleague after git clone
-megamemory sync init
+megamemory sync init                 # or `megamemory sync init --hooks merge` to auto-pull on git updates
 megamemory sync pull                 # creates live DB if missing and applies shared.db
 ```
 
 - **Commit immediately after `sync push`.** Always commit `.megamemory/shared.db`
   right after `sync push` so `base.db` and the committed snapshot stay aligned.
-- **Automatic `pull` on git updates.** `sync init` installs POSIX sh hooks
-  (`post-merge`, `post-rewrite`, `post-checkout` on branch switch) that run
-  `megamemory sync pull --quiet --db "<rel-db>"` after checking that the baked
-  `node` executable and CLI entry point still exist. Incoming knowledge tables
-  are applied into the live database in place inside one `BEGIN IMMEDIATE`
-  transaction: the running MCP server keeps working and sees new nodes without
-  restart, and local `meta`/`timeline`/`usage` tables are untouched. The hook
-  always exits 0 so a sync failure never breaks `git pull`; manual
-  `megamemory sync pull` behaves identically. If `node` is upgraded (e.g. via
-  nvm) or the package is reinstalled / an npx cache is cleared, the hook prints
-  a hint (and `sync status` warns); re-running `megamemory sync init` refreshes
-  the baked paths in place.
+- **Optional per-project git hooks (`save`, `merge`, `push`).** Each project (or
+  monorepo subproject) stores its own git-ignored toggle in
+  `<dbDir>/megamemory.config.json` under `"hooks": { "save": false, "merge": false, "push": false, "commit_msg": false }`
+  (missing file or key means `false`; sibling sections such as `provenance`,
+  `dedupe`, and `expiry` are preserved). All three sync hooks are POSIX sh
+  scripts (LF line endings) calling `megamemory sync hook-run <save|merge|push> --db "<rel-db>"`,
+  which checks the project config first and exits `0` immediately when disabled:
+  - **`save` (`pre-commit`):** if the live DB changed since `base.db` and
+    `shared.db == base.db`, snapshots `.megamemory/shared.db` (`syncPush`) and
+    stages it (`git add -- <rel>/shared.db`) into the commit. Fast no-op when
+    `live == base` and `shared.db == base.db` (no noise in git). Refuses with
+    exit `1` if `shared.db != base.db` so unmerged remote changes are never
+    overwritten (run `megamemory sync pull` first, or bypass with
+    `git commit --no-verify`).
+  - **`merge` (`post-merge`, `post-rewrite`, `post-checkout` on branch switch `$3 = 1`):**
+    runs `sync pull --quiet`, applying incoming knowledge tables into the live
+    database in place inside one `BEGIN IMMEDIATE` transaction (running MCP
+    servers see new nodes without restart, and local `meta`/`timeline`/`usage`
+    tables are untouched). Always exits `0` so a sync failure never breaks
+    `git pull`/`merge`/`rebase`/`checkout`; manual `megamemory sync pull`
+    behaves identically.
+  - **`push` (`pre-push`):** read-only gate (does not modify DBs or git and
+    reads `< /dev/null` so it never consumes `stdin` from other hooks). Blocks
+    `git push` with exit `1` and the exact recovery command if `shared.db` has
+    uncommitted changes or the live database has unpublished knowledge relative
+    to `base.db` (bypass with `git push --no-verify`).
+  - **Stale baked paths (nvm / reinstall):** if the baked `node` executable or
+    CLI entry point no longer exists, all three hooks print a warning to
+    `stderr` and exit `0` so git stays usable (`hooks status` and `sync status`
+    flag it). Re-running `megamemory sync init` (without `--hooks`) refreshes
+    the baked paths only for groups already enabled in `megamemory.config.json`
+    and never enables disabled groups.
 - **Monorepo subprojects & safety guards.** Running `sync init` inside a
   monorepo subdirectory (or with `--db` / `MEGAMEMORY_DB_PATH` pointing to a
-  subproject) prefixes `.gitignore`/`.gitattributes` rules with `<rel>/` and
-  bakes `--db "<rel>/.megamemory/knowledge.db"` into the hooks so `git pull`
-  from the repo root updates that subproject's database without touching any
-  other database. Before writing anything, `sync init` refuses (exit 1, no
+  subproject) uses project-scoped markers (`# >>> megamemory:sync:<relDir>` in
+  `.gitignore`/`.gitattributes` and `# >>> megamemory:hook:<group>:<relDir>` in
+  `.git/hooks/*`) and verifies that `<relDir>/megamemory.config.json` is
+  git-ignored. Two subprojects in one repository can enable or disable their
+  own `save`/`merge`/`push` hooks independently without overwriting each other.
+  Before writing anything, `sync init` and `hooks enable` refuse (exit 1, no
   files modified) if the database directory lies outside the git working tree
-  (where `shared.db` cannot be tracked) or if any of the three hook files is
-  tracked by git (such as `.husky/` via `core.hooksPath`, because baked
-  machine paths must not be committed).
-- **Inspecting and removing.** `megamemory sync status [--repo PATH]` reports
-  paths, git state of `shared.db`, hook status (including missing baked
-  `node`/`entry`/`db` paths), and divergence (read-only).
-  `megamemory sync uninstall [--repo PATH]` removes only the managed blocks and
-  hook files created by `sync init`, leaving all database files intact.
+  (where `shared.db` cannot be tracked) or if any target hook file is tracked
+  by git (such as `.husky/` via `core.hooksPath`, because baked machine paths
+  must not be committed).
+- **Inspecting and removing.** `megamemory sync status [--repo PATH] [--db PATH]`
+  reports paths, git state of `shared.db`, per-group hook status (`save`,
+  `merge`, `push`, including missing baked `node`/`entry`/`db` paths and
+  config/hook drift), and divergence (read-only).
+  `megamemory sync uninstall [--repo PATH] [--db PATH]` removes this project's
+  sync managed blocks (including legacy `v2.16.0` `megamemory:sync` blocks) and
+  resets `save`/`merge`/`push` to `false` in `megamemory.config.json`, leaving
+  `commit_msg` and all database files intact.
 - **Resolving a git conflict on `shared.db`.** If `git merge` or `git rebase`
   stops with a binary conflict on `.megamemory/shared.db`, run:
 
@@ -1017,40 +1050,70 @@ agent saw a reminder.
 
 ### Git hooks
 
-Optional, explicit owner installation — separate from MCP-client
-`megamemory install`:
+All git hooks are **disabled by default** in every project and managed
+explicitly per project — separate from MCP-client `megamemory install`:
 
 ```bash
-megamemory hooks install [--repo PATH]     # default: current directory
-megamemory hooks status [--repo PATH]
-megamemory hooks uninstall [--repo PATH]
+# Unified per-project control (groups: save, merge, push, commit-msg; aliases: sync, all)
+megamemory hooks enable save,merge,push [--repo PATH] [--db PATH]
+megamemory hooks enable sync [--repo PATH] [--db PATH]   # alias for save,merge,push
+megamemory hooks enable all [--repo PATH] [--db PATH]    # save,merge,push,commit-msg
+megamemory hooks disable push [--repo PATH] [--db PATH]
+megamemory hooks status [--repo PATH] [--db PATH]
+
+# Backward-compatible shortcuts for commit-msg only (no database or .megamemory/ created)
+megamemory hooks install [--repo PATH]     # same as enabling commit-msg
+megamemory hooks uninstall [--repo PATH]   # same as disabling commit-msg
+
+# Monorepo example: independent hook policies for two subprojects in one repository
+megamemory hooks enable save,push --db packages/api/.megamemory/knowledge.db
+megamemory hooks enable merge     --db packages/web/.megamemory/knowledge.db
 ```
 
-- `install` adds one managed block (`# >>> megamemory:commit-msg` …
-  `# <<< megamemory:commit-msg`) to the repository's `commit-msg` hook; repeated
-  installation does not duplicate it. Existing foreign hook code is preserved
-  (the block is appended with a warning), and `uninstall` removes only the
-  managed block. `core.hooksPath` is honored, including creating the target
-  directory when needed; `status` reports the path, override and installation
-  state.
-- The managed script uses LF line endings and POSIX sh, including Git for
-  Windows. Appending to a foreign hook is accepted only with a recognized POSIX
-  sh shebang and LF; a BOM, CRLF shebang, different interpreter, symlink or
-  altered managed block causes an explicit refusal rather than an unsafe
-  rewrite.
-- For staged code files, the hook rejects a commit without a `memory:` line.
-  Use `memory: <id>` for real nodes created or updated by the work, or
-  `memory: нечего — <причина>` when there is legitimately no new verified
-  knowledge. Pure reading and successful reuse need no invented record.
-  Documentation-only commits do not require the line. Copy the same line into
-  the PR description using the
+- **Four groups and two aliases:**
+  - `save` (`pre-commit`) — auto-snapshots `.megamemory/shared.db` when the live
+    DB changed and stages it into the commit;
+  - `merge` (`post-merge`, `post-rewrite`, `post-checkout` on branch switch) —
+    quietly runs `sync pull` (always exits `0`);
+  - `push` (`pre-push`) — read-only gate blocking `git push` when `shared.db` is
+    uncommitted or the live DB has unpublished changes;
+  - `commit-msg` — local check for the `memory:` line on staged code commits;
+  - aliases: `sync` = `save,merge,push`, `all` = `save,merge,push,commit-msg`.
+- **Per-project config & double-lock `disable`.** Toggle state is stored locally
+  in `<dbDir>/megamemory.config.json` (git-ignored) under `"hooks"`. `disable`
+  both removes this project's managed block from `.git/hooks/*` and writes
+  `false` to `megamemory.config.json` (on an empty repo without `.megamemory/`,
+  `disable` and `uninstall` are no-ops and do not create `.megamemory/`). Even
+  if a hook script is invoked manually, `sync hook-run` checks the config and
+  no-ops when disabled.
+- **Prerequisites & legacy migration.** Enabling `save`, `merge`, or `push`
+  requires git sync to be initialized in that project first (`megamemory sync init`,
+  or `megamemory sync init --hooks ...` in one command); `commit-msg` works in
+  any git repository without `sync init` and without creating a database. Legacy
+  `v2.16.0` `# >>> megamemory:sync` blocks are reported by `status`, upgraded to
+  project-scoped `# >>> megamemory:hook:merge:<relDir>` by `hooks enable merge`,
+  and removed by `hooks disable merge` or `sync uninstall`.
+- **Managed blocks & safety.** Sync hooks use project-scoped markers
+  (`# >>> megamemory:hook:<group>:<relDir>`), while `commit-msg` uses
+  `# >>> megamemory:commit-msg`. Repeated enable/install does not duplicate
+  blocks, existing foreign hook code is preserved (appended with a warning),
+  and `disable`/`uninstall` removes only this project's block. `core.hooksPath`
+  is honored; managed scripts use LF line endings and POSIX sh, including Git
+  for Windows. Appending to a foreign hook is accepted only with a recognized
+  POSIX sh shebang and LF; a BOM, CRLF shebang, different interpreter, symlink,
+  altered managed block, or (for `save`/`merge`/`push`) a git-tracked hook file
+  causes an explicit refusal rather than an unsafe rewrite.
+- **`commit-msg` check details.** For staged code files, the `commit-msg` hook
+  rejects a commit without a `memory:` line. Use `memory: <id>` for real nodes
+  created or updated by the work, or `memory: нечего — <причина>` when there is
+  legitimately no new verified knowledge. Pure reading and successful reuse need
+  no invented record. Documentation-only commits do not require the line. Copy
+  the same line into the PR description using the
   [commit and PR templates](./docs/commits.md); templates are installed
-  manually, not written into other repositories automatically.
-- This is a local message check: no database, model calls, network or automatic
-  memory writes, and no proof that an ID is real or its evidence valid. It does
-  not validate PRs. `git commit --no-verify` bypasses it, and an early exit in
-  a foreign hook before the appended block can bypass it too. This is a
-  reminder, not a guarantee of recorded work.
+  manually, not written into other repositories automatically. This is a local
+  message check (no database, model calls, network, automatic writes, ID
+  verification, or PR checks); `git commit --no-verify` or an early exit in a
+  foreign hook bypasses it.
 
 ### Which commands never write to the database
 
@@ -1067,8 +1130,10 @@ The full access matrix lives in [docs/readonly.md](docs/readonly.md).
 | `stats --funnel --json` / `stats --health --json` without `--prune` | read-only | The exact scripted snapshots only (combined `--funnel --health --json` too); plain `stats`, non-JSON funnel/health, and any `--prune` path are RW. |
 | `expire` without `--apply` | read-only | Dry-run validates IDs and reports the replacement expiry; `--apply` is atomic RW. |
 | `migrate --dry-run` / `repair-ids --dry-run` | unchanged source | Run the real operation on a disposable coherent snapshot and fingerprint source main+WAL. |
-| `sync status` | read-only | Inspects paths, git state, hooks and divergence; never writes to `meta`, `timeline` or `usage`. |
+| `sync status` | read-only | Inspects paths, git state, per-group hooks and divergence; never writes to `meta`, `timeline` or `usage`. |
 | `sync pull --dry-run` / `sync push --dry-run` | unchanged source | Prints the planned changes without modifying the live database, `base.db`, `shared.db` or backups. |
+| `hooks status` | no database write | Inspects `.git/hooks` and `megamemory.config.json`; never opens SQLite or creates `.megamemory/`. |
+| `sync hook-run push` (`pre-push` hook) | read-only | Compares live vs `base.db` via temporary read copies and checks `git status`; never modifies DBs or git. |
 | test access under `MEGAMEMORY_FIXTURES_DIR` | read-only only | A test guard rejects RW opens of pinned fixtures. |
 
 `MEGAMEMORY_ALLOW_AUTO_MIGRATE=1` has a deliberately narrow scope: it changes
@@ -1086,8 +1151,11 @@ like a plan: `stats`, `bench` and `doctor` open the database for writing (plain
 schema); `consolidate` and `digest` dry-runs construct an RW `KnowledgeDB`;
 `serve` and MCP write usage/timeline and may perform startup hygiene; `merge`
 (reading its inputs and optional `--base` read-only), `resolve`, `sync pull`,
-`sync push`, `sync init`, `sync uninstall`, all apply modes, and write tools
-mutate their documented targets.
+`sync push`, `sync init`, `sync uninstall`, `sync hook-run save` (writes
+`shared.db`, `base.db` and stages `shared.db`), `sync hook-run merge`
+(delegates to `sync pull`), all apply modes, and write tools mutate their
+documented targets (`hooks enable|disable|install|uninstall` write hook files
+and `megamemory.config.json`, without writing to SQLite).
 Therefore copy `fixtures/demo.db` before using it outside the guarded
 read-only paths.
 
