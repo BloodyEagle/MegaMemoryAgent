@@ -973,4 +973,190 @@ describe("Per-project git hooks (Plan 45 H1-H11)", () => {
       console.log = origLog;
     }
   });
+
+  it("Review P1-1: prefix-colliding relDir (.megamemory and .megamemory-v2) coexist cleanly in .gitignore and hooks", () => {
+    const dir = makeTempDir("mm-p45-prefix-");
+    initRepo(dir);
+    const dbA = path.join(dir, ".megamemory", "knowledge.db");
+    const dbB = path.join(dir, ".megamemory-v2", "knowledge.db");
+    insertNode(dbA, "pa-1", "project A");
+    insertNode(dbB, "pb-1", "project B");
+
+    // Initialize B first (.megamemory-v2), then A (.megamemory) — prefix collision test
+    syncInit({ repoPath: dir, dbPath: dbB, hooks: ["save", "push"] });
+    syncInit({ repoPath: dir, dbPath: dbA, hooks: ["save", "push"] });
+
+    const preCommit = fs.readFileSync(path.join(dir, ".git", "hooks", "pre-commit"), "utf8");
+    expect(preCommit).toContain("# >>> megamemory:hook:save:.megamemory-v2");
+    expect(preCommit).toContain("# >>> megamemory:hook:save:.megamemory ");
+
+    // Disable A only -> B remains intact
+    applyProjectSyncHooks({ repoPath: dir, dbPath: dbA, disable: ["save"], createConfigDir: false });
+    const preCommitAfter = fs.readFileSync(path.join(dir, ".git", "hooks", "pre-commit"), "utf8");
+    expect(preCommitAfter).toContain("# >>> megamemory:hook:save:.megamemory-v2");
+    expect(preCommitAfter).not.toContain("# >>> megamemory:hook:save:.megamemory ");
+
+    // Uninstall B -> A's .gitignore block remains intact
+    syncUninstall(dir, dbB);
+    const gi = fs.readFileSync(path.join(dir, ".gitignore"), "utf8");
+    expect(gi).toContain("# >>> megamemory:sync:.megamemory ");
+    expect(gi).not.toContain("# >>> megamemory:sync:.megamemory-v2");
+  });
+
+  it("Review P1-2: --repo <subdir> targets subproject consistently across sync init, hooks enable/status, and sync uninstall without touching root", async () => {
+    const dir = makeTempDir("mm-p45-repo-subdir-");
+    initRepo(dir);
+    const subA = path.join(dir, "packages", "a");
+    fs.mkdirSync(subA, { recursive: true });
+
+    const rootDb = path.join(dir, ".megamemory", "knowledge.db");
+    insertNode(rootDb, "root-n1", "root");
+    syncInit({ repoPath: dir, dbPath: rootDb, hooks: ["save"] });
+
+    const origLog = console.log;
+    console.log = () => {};
+    try {
+      // Init subproject via --repo packages/a (no live DB yet)
+      await runSync(["init", "--repo", subA]);
+      runHooks(["enable", "push", "--repo", subA]);
+      expect(readProjectHooksConfig(path.join(subA, ".megamemory", "knowledge.db")).config.push).toBe(true);
+      expect(readProjectHooksConfig(rootDb).config.push).toBe(false);
+
+      // Uninstall subproject via --repo packages/a must NOT touch root blocks
+      await runSync(["uninstall", "--repo", subA]);
+      const gi = fs.readFileSync(path.join(dir, ".gitignore"), "utf8");
+      expect(gi).toContain("# >>> megamemory:sync:.megamemory ");
+      expect(gi).not.toContain("packages/a/.megamemory");
+      expect(fs.existsSync(path.join(dir, ".git", "hooks", "pre-commit"))).toBe(true);
+      expect(fs.existsSync(path.join(dir, ".git", "hooks", "pre-push"))).toBe(false);
+    } finally {
+      console.log = origLog;
+    }
+  });
+
+  it("Review P1-3: pre-push (H7) detects uncommitted WAL writes while a second RW KnowledgeDB connection is open", () => {
+    const root = makeTempDir("mm-p45-push-wal-");
+    const bare = path.join(root, "remote.git");
+    const cloneA = path.join(root, "clone-a");
+    fs.mkdirSync(bare, { recursive: true });
+    git(bare, ["init", "--bare"]);
+    git(root, ["clone", bare, cloneA]);
+    git(cloneA, ["config", "user.name", "Test"]);
+    git(cloneA, ["config", "user.email", "test@example.com"]);
+    fs.writeFileSync(path.join(cloneA, "f.txt"), "1\n", "utf8");
+    git(cloneA, ["add", "f.txt"]);
+    git(cloneA, ["commit", "-m", "chore: init"]);
+    git(cloneA, ["push", "-u", "origin", "HEAD"]);
+
+    const dbPath = path.join(cloneA, ".megamemory", "knowledge.db");
+    insertNode(dbPath, "wal-n1", "initial");
+    syncInit({ repoPath: cloneA, dbPath, hooks: ["push"] });
+    git(cloneA, ["add", ".gitignore", ".gitattributes", ".megamemory/shared.db"]);
+    git(cloneA, ["commit", "-m", "chore: sync init"]);
+    git(cloneA, ["push"]);
+
+    // Hold open a second RW KnowledgeDB connection and write a node in WAL mode
+    const liveConn = new KnowledgeDB(dbPath);
+    try {
+      liveConn.insertNode({
+        id: "wal-n2",
+        name: "wal-only-node",
+        kind: "feature",
+        summary: "Written while MCP connection stays open",
+        why: null,
+        file_refs: null,
+        parent_id: null,
+        created_by_task: null,
+        embedding: null,
+      });
+
+      const pushRes = spawnSync("git", ["push"], { cwd: cloneA, encoding: "utf8", shell: false });
+      expect(pushRes.status).not.toBe(0);
+      expect(pushRes.stderr).toContain("неопубликованные знания");
+    } finally {
+      liveConn.close();
+    }
+  });
+
+  it("Review P1-4: legacy .gitignore block migrates cleanly on syncInit, and manually altered legacy block is rejected", () => {
+    const dir = makeTempDir("mm-p45-legacy-gi-");
+    initRepo(dir);
+    const dbPath = path.join(dir, ".megamemory", "knowledge.db");
+    insertNode(dbPath, "leg-1", "seed");
+
+    // 1) Valid legacy v2.16.0 .gitignore block migrates in place
+    const legacyValid = [
+      "# >>> megamemory:sync (managed block — не править вручную)",
+      "# megamemory:origin=created",
+      "!.megamemory/",
+      ".megamemory/*",
+      "!.megamemory/shared.db",
+      "# <<< megamemory:sync",
+      "",
+    ].join("\n");
+    fs.writeFileSync(path.join(dir, ".gitignore"), legacyValid, "utf8");
+    const res = syncInit({ repoPath: dir, dbPath });
+    expect(res.gitignoreStatus).toBe("updated");
+    const migrated = fs.readFileSync(path.join(dir, ".gitignore"), "utf8");
+    expect(migrated).toContain("# >>> megamemory:sync:.megamemory ");
+    expect(migrated).not.toContain("# >>> megamemory:sync (managed block");
+
+    // 2) Manually altered legacy block is rejected instead of appending a duplicate
+    const dir2 = makeTempDir("mm-p45-legacy-gi-bad-");
+    initRepo(dir2);
+    const dbPath2 = path.join(dir2, ".megamemory", "knowledge.db");
+    const legacyAltered = [
+      "# >>> megamemory:sync (managed block — не править вручную)",
+      "# megamemory:origin=created",
+      "!.megamemory/",
+      ".megamemory/*",
+      "# manual edit",
+      "!.megamemory/shared.db",
+      "# <<< megamemory:sync",
+      "",
+    ].join("\n");
+    fs.writeFileSync(path.join(dir2, ".gitignore"), legacyAltered, "utf8");
+    expect(() => syncInit({ repoPath: dir2, dbPath: dbPath2 })).toThrow(/повреждённый/);
+    expect(fs.readFileSync(path.join(dir2, ".gitignore"), "utf8")).toBe(legacyAltered);
+  });
+
+  it("Review P2-1/P2-6/P2-7/P2-8: disable does not create config, install --db does not create missing dir, status shows broken JSON & commit-msg mismatch, --hooks push init parses", async () => {
+    const dir = makeTempDir("mm-p45-p2-");
+    initRepo(dir);
+    const dbPath = path.join(dir, ".megamemory", "knowledge.db");
+
+    const logs: string[] = [];
+    const origLog = console.log;
+    console.log = (...args: unknown[]) => logs.push(args.join(" "));
+    try {
+      // P2-6: hooks install --db <missing> must not create .megamemory/
+      runHooks(["install", "--repo", dir, "--db", dbPath]);
+      expect(fs.existsSync(path.dirname(dbPath))).toBe(false);
+
+      // P2-1: hooks disable all when .megamemory/ exists without config must not create megamemory.config.json
+      fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+      runHooks(["disable", "all", "--repo", dir]);
+      expect(fs.existsSync(path.join(dir, ".megamemory", "megamemory.config.json"))).toBe(false);
+
+      // P2-8: megamemory sync --hooks push init parses push as hooks target
+      await runSync(["--hooks", "push", "init", "--repo", dir]);
+      expect(readProjectHooksConfig(dbPath).config.push).toBe(true);
+      expect(readProjectHooksConfig(dbPath).config.save).toBe(false);
+
+      // P2-7: commit-msg mismatch & broken JSON warning in hooks status
+      runHooks(["install", "--repo", dir]);
+      fs.unlinkSync(path.join(dir, ".git", "hooks", "commit-msg"));
+      logs.length = 0;
+      runHooks(["status", "--repo", dir]);
+      expect(logs.join("\n")).toContain("commit-msg (commit-msg): конфиг=включён; рассинхрон");
+
+      fs.writeFileSync(path.join(dir, ".megamemory", "megamemory.config.json"), "{ broken", "utf8");
+      logs.length = 0;
+      runHooks(["status", "--repo", dir]);
+      expect(logs.join("\n")).toContain("Предупреждение конфига:");
+      expect(() => runHooks(["enable", "save", "--repo", dir])).toThrow(/megamemory\.config\.json/);
+    } finally {
+      console.log = origLog;
+    }
+  });
 });

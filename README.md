@@ -1133,7 +1133,7 @@ The full access matrix lives in [docs/readonly.md](docs/readonly.md).
 | `sync status` | read-only | Inspects paths, git state, per-group hooks and divergence; never writes to `meta`, `timeline` or `usage`. |
 | `sync pull --dry-run` / `sync push --dry-run` | unchanged source | Prints the planned changes without modifying the live database, `base.db`, `shared.db` or backups. |
 | `hooks status` | no database write | Inspects `.git/hooks` and `megamemory.config.json`; never opens SQLite or creates `.megamemory/`. |
-| `sync hook-run push` (`pre-push` hook) | read-only | Compares live vs `base.db` via temporary read copies and checks `git status`; never modifies DBs or git. |
+| `sync hook-run push` (`pre-push` hook) | read-only | Compares live vs `base.db` in read-only mode (`PRAGMA query_only = ON`) and checks `git status`; never modifies DBs or git. |
 | test access under `MEGAMEMORY_FIXTURES_DIR` | read-only only | A test guard rejects RW opens of pinned fixtures. |
 
 `MEGAMEMORY_ALLOW_AUTO_MIGRATE=1` has a deliberately narrow scope: it changes

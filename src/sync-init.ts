@@ -257,59 +257,34 @@ const DEFAULT_MANAGED_SUFFIX = " (managed block — не править вруч
 /**
  * Find a legacy v2.16.0 `# >>> megamemory:sync` block without colliding with scoped
  * `# >>> megamemory:sync:<relDir>` markers (whose prefix is also `# >>> megamemory:sync`).
+ * Throws if legacy markers are present but malformed or altered.
  */
 function findLegacySyncTextBlock(
   bytes: Buffer,
   extractRelDir: (body: string) => string | null,
 ): (LegacyTextBlock & { relDir: string }) | undefined {
-  const openBase = `${LEGACY_SYNC_START_MARKER}${DEFAULT_MANAGED_SUFFIX}`;
-  const openBuf = Buffer.from(openBase, "utf8");
-  let searchFrom = 0;
-  while (searchFrom < bytes.length) {
-    const idx = bytes.indexOf(openBuf, searchFrom);
-    if (idx === -1) return undefined;
-    searchFrom = idx + openBuf.length;
-    if (idx > 0 && bytes[idx - 1] !== 10) continue;
-
-    const afterOpen = idx + openBuf.length;
-    let eol: "\n" | "\r\n";
-    if (bytes[afterOpen] === 13 && bytes[afterOpen + 1] === 10) eol = "\r\n";
-    else if (bytes[afterOpen] === 10) eol = "\n";
-    else continue;
-
-    const endBuf = Buffer.from(`${LEGACY_SYNC_END_MARKER}${eol}`, "utf8");
-    const beginLen = openBuf.length + eol.length;
-    let endSearch = idx + beginLen;
-    let stop = -1;
-    while (endSearch < bytes.length) {
-      const candidate = bytes.indexOf(endBuf, endSearch);
-      if (candidate === -1) break;
-      const prevOk = eol === "\r\n"
-        ? candidate >= 2 && bytes[candidate - 2] === 13 && bytes[candidate - 1] === 10
-        : candidate >= 1 && bytes[candidate - 1] === 10;
-      if (prevOk) {
-        stop = candidate;
-        break;
-      }
-      endSearch = candidate + 1;
-    }
-    if (stop === -1) return undefined;
-
-    const inside = bytes.subarray(idx + beginLen, stop).toString("utf8");
-    const originRe = eol === "\r\n"
-      ? /^# megamemory:origin=(created|empty|append|append-lf)\r\n/
-      : /^# megamemory:origin=(created|empty|append|append-lf)\n/;
-    const match = inside.match(originRe);
-    if (!match) return undefined;
-    const origin = match[1] as LegacyTextBlock["origin"];
-    const rawBody = inside.slice(match[0].length);
-    const body = (eol === "\r\n" ? rawBody.replace(/\r\n/g, "\n") : rawBody).replace(/\n$/, "");
-    const relDir = extractRelDir(body);
-    if (!relDir) return undefined;
-
-    return { start: idx, end: stop + endBuf.length, origin, eol, body, relDir };
-  }
-  return undefined;
+  let detectedRelDir: string | null = null;
+  const legacySpec: ManagedBlockSpec = {
+    startMarker: LEGACY_SYNC_START_MARKER,
+    endMarker: LEGACY_SYNC_END_MARKER,
+    body: "",
+    eolMode: "preserve",
+    errorPrefix: "megamemory sync",
+    validateBody: (normalized) => {
+      detectedRelDir = extractRelDir(normalized);
+      return detectedRelDir !== null;
+    },
+  };
+  const block = readBlock(bytes, legacySpec);
+  if (!block || !detectedRelDir) return undefined;
+  return {
+    start: block.start,
+    end: block.end,
+    origin: block.origin,
+    eol: block.eol,
+    body: block.body,
+    relDir: detectedRelDir,
+  };
 }
 
 function removeLegacySyncTextBlockIfMatches(
@@ -672,7 +647,7 @@ function resolveProjectContext(
 
   const livePath = options.dbPath
     ? path.resolve(options.dbPath)
-    : path.join(options.repoPath ? root : process.cwd(), ".megamemory", "knowledge.db");
+    : path.join(options.repoPath ? path.resolve(options.repoPath) : process.cwd(), ".megamemory", "knowledge.db");
 
   const dbDir = path.dirname(livePath);
   const relDir = relativeInsideRoot(root, dbDir);
@@ -853,6 +828,7 @@ export function applyProjectSyncHooks(options: ApplyProjectSyncHooksOptions): Ap
   const shouldCreateDir = options.createConfigDir ?? enableSet.size > 0;
   const updatedConfig = writeProjectHooksConfig(ctx.livePath, patch, {
     createDir: shouldCreateDir,
+    onlyIfExists: enableSet.size === 0 && !shouldCreateDir,
   });
 
   return {
@@ -995,7 +971,7 @@ export function syncInit(options: SyncInitOptions): SyncInitResult {
       requireSyncConfigured: false,
       nodeExecPath: nodeExec,
       entryPoint: entry,
-      createConfigDir: groupsToEnable.length > 0 || options.hooks !== undefined,
+      createConfigDir: groupsToEnable.length > 0,
     });
     hooksResult = applied.hooks;
   }

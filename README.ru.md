@@ -1151,7 +1151,7 @@ megamemory hooks enable merge     --db packages/web/.megamemory/knowledge.db
 | `sync status` | readonly | Показывает пути, git-состояние, хуки по группам и расхождения; никогда не пишет в `meta`, `timeline` и `usage`. |
 | `sync pull --dry-run` / `sync push --dry-run` | источник не меняется | Печатает план изменений, не меняя живую базу, `base.db`, `shared.db` и резервные копии. |
 | `hooks status` | без записи в БД | Проверяет `.git/hooks` и `megamemory.config.json`; не открывает SQLite и не создаёт `.megamemory/`. |
-| `sync hook-run push` (хук `pre-push`) | readonly | Сравнивает живую базу и `base.db` через временные копии и проверяет `git status`; не меняет БД и git. |
+| `sync hook-run push` (хук `pre-push`) | readonly | Сравнивает живую базу и `base.db` в readonly-режиме (`PRAGMA query_only = ON`) и проверяет `git status`; не меняет БД и git. |
 | тестовый доступ под `MEGAMEMORY_FIXTURES_DIR` | только readonly | Тестовый guard отклоняет RW-открытие закреплённых фикстур. |
 
 Область `MEGAMEMORY_ALLOW_AUTO_MIGRATE=1` намеренно узкая: переменная

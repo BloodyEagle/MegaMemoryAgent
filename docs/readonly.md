@@ -18,7 +18,7 @@ from a read-only `KnowledgeDB`, and what happens on a schema mismatch.
 | `megamemory sync status [--repo PATH] [--db PATH]` | read-only | Reports paths, git state of `shared.db`, per-group hooks (`save`, `merge`, `push`), and divergence; never writes to `meta`, `timeline`, or `usage`. |
 | `megamemory sync pull --dry-run` / `sync push --dry-run` | source unchanged | Prints the planned node/edge/conflict summary without writing to the live database, `base.db`, `shared.db`, or backups (`sync pull --dry-run` rolls back its transaction). |
 | `megamemory hooks status [--repo PATH] [--db PATH]` | read-only (no DB open) | Inspects `.git/hooks` (or `core.hooksPath`) and `megamemory.config.json`; never opens SQLite or creates `.megamemory/`. |
-| `megamemory sync hook-run push --db <path>` (`pre-push` hook) | read-only | Compares knowledge tables of live DB vs `base.db` via temporary read copies and runs `git status --porcelain`; never modifies the live DB, `base.db`, `shared.db`, or git state. |
+| `megamemory sync hook-run push --db <path>` (`pre-push` hook) | read-only (`PRAGMA query_only = ON`) | Compares knowledge tables of live DB vs `base.db` in read-only mode (including committed WAL frames) and runs `git status --porcelain`; never modifies the live DB, `base.db`, `shared.db`, or git state. |
 | test access below `MEGAMEMORY_FIXTURES_DIR` | read-only only | The test guard rejects an RW `KnowledgeDB` open before a connection is created. |
 
 A snapshot dry-run is not a reusable transaction or a promise about a later

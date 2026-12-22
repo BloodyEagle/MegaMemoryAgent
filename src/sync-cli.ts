@@ -1,4 +1,3 @@
-import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { valueFlag } from "./cli-flags.js";
 import { resolveDbPath } from "./db-path.js";
@@ -43,7 +42,13 @@ function parseSyncArgs(args: string[]): {
       }
       hooksFlagSeen = true;
       const next = args[i + 1];
-      if (next !== undefined && !next.startsWith("-") && (positional.length > 0 || !KNOWN_SUBCOMMANDS.has(next))) {
+      const nextIsHooksValueBeforeInit =
+        positional.length === 0 && next !== undefined && KNOWN_SUBCOMMANDS.has(next) && args[i + 2] === "init";
+      if (
+        next !== undefined
+        && !next.startsWith("-")
+        && (positional.length > 0 || !KNOWN_SUBCOMMANDS.has(next) || nextIsHooksValueBeforeInit)
+      ) {
         hooksFlagValue = next;
         i++;
       } else {
@@ -130,17 +135,7 @@ function resolveCliSyncDbPath(args: string[], repo?: string): string {
   const explicitDb = valueFlag(args, "--db");
   const envDb = process.env.MEGAMEMORY_DB_PATH?.trim();
   if (!explicitDb && !envDb && repo) {
-    const probe = spawnSync("git", ["rev-parse", "--show-toplevel"], {
-      cwd: path.resolve(repo),
-      encoding: "utf8",
-      shell: false,
-      timeout: 30_000,
-      windowsHide: true,
-    });
-    const baseDir = probe.status === 0 && probe.stdout.trim()
-      ? probe.stdout.trim()
-      : path.resolve(repo);
-    return path.join(baseDir, ".megamemory", "knowledge.db");
+    return path.join(path.resolve(repo), ".megamemory", "knowledge.db");
   }
   return resolveDbPath(args, { allowCreate: true });
 }
@@ -182,7 +177,8 @@ export async function runSync(args: string[]): Promise<void> {
     console.log(`.gitignore: ${statusLabel(res.gitignoreStatus)}`);
     console.log(`.gitattributes: ${statusLabel(res.gitattributesStatus)}`);
     if (res.enabledGroups.length === 0 && Object.keys(res.hooks).length === 0) {
-      console.log("Хуки git: отключены по умолчанию (включить: megamemory hooks enable save,merge,push)");
+      const dbHint = res.relDbPath === ".megamemory/knowledge.db" ? "" : ` --db ${res.relDbPath}`;
+      console.log(`Хуки git: отключены по умолчанию (включить: megamemory hooks enable save,merge,push${dbHint})`);
     } else {
       for (const [name, info] of Object.entries(res.hooks)) {
         if (!info) continue;
@@ -206,7 +202,12 @@ export async function runSync(args: string[]): Promise<void> {
   if (parsed.subcommand === "uninstall") {
     const repoPath = parsed.repo ? path.resolve(parsed.repo) : process.cwd();
     const explicitDb = valueFlag(args, "--db");
-    const dbPath = explicitDb ? path.resolve(explicitDb) : undefined;
+    const envDb = process.env.MEGAMEMORY_DB_PATH?.trim();
+    const dbPath = explicitDb
+      ? path.resolve(explicitDb)
+      : envDb && !parsed.repo
+        ? path.resolve(envDb)
+        : undefined;
     const res = syncUninstall(repoPath, dbPath);
     console.log(`Репозиторий: ${res.repoRoot}`);
     console.log(`Проект (rel): ${res.relDir}`);

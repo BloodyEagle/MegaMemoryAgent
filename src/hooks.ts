@@ -112,9 +112,9 @@ function invocation(args: string[]): {
   };
 }
 
-function resolveHooksDbPath(root: string, explicitRepo: boolean, explicitDb?: string): string {
+function resolveHooksDbPath(root: string, repo: string, explicitRepo: boolean, explicitDb?: string): string {
   if (explicitDb !== undefined) return path.resolve(explicitDb);
-  if (explicitRepo) return path.join(root, ".megamemory", "knowledge.db");
+  if (explicitRepo) return path.join(path.resolve(repo), ".megamemory", "knowledge.db");
   const envDb = process.env.MEGAMEMORY_DB_PATH?.trim();
   if (envDb) return path.resolve(envDb);
   const cwdMeta = path.join(process.cwd(), ".megamemory");
@@ -166,10 +166,10 @@ function formatGroupStatusLine(info: SyncHookGroupInspection): string {
 export function runHooks(args: string[]): void {
   const { action, repo, explicitRepo, explicitDb, targets } = invocation(args);
   const root = git(repo, ["rev-parse", "--show-toplevel"])!;
-  const dbPath = resolveHooksDbPath(root, explicitRepo, explicitDb);
-  const { hook, hooksPath, entry } = resolveCommitMsgHook(root);
+  const dbPath = resolveHooksDbPath(root, repo, explicitRepo, explicitDb);
 
   if (action === "status") {
+    const { hook, hooksPath, entry } = resolveCommitMsgHook(root);
     const bytes = entry ? fs.readFileSync(hook) : Buffer.alloc(0);
     const block = readBlock(bytes, COMMIT_MSG_SPEC);
     console.log(`Путь commit-msg: ${hook}`);
@@ -192,6 +192,15 @@ export function runHooks(args: string[]): void {
       for (const group of ["save", "merge", "push"] as const) {
         console.log(formatGroupStatusLine(insp.groups[group]));
       }
+      const commitMsgCfgText = insp.config.commitMsg ? "включён" : "отключён (по умолчанию)";
+      const commitMsgBlockText = block && !insp.config.commitMsg
+        ? "рассинхрон: блок есть, в конфиге отключён"
+        : !block && insp.config.commitMsg
+          ? "рассинхрон: в конфиге включён, блок отсутствует"
+          : block
+            ? "блок установлен"
+            : "блок не установлен";
+      console.log(`  commit-msg (commit-msg): конфиг=${commitMsgCfgText}; ${commitMsgBlockText}`);
       const pathWarnings: string[] = [];
       for (const [hookName, h] of Object.entries(insp.hooks)) {
         if (!h?.installed) continue;
@@ -207,6 +216,7 @@ export function runHooks(args: string[]): void {
   }
 
   if (action === "install") {
+    const { hook, hooksPath, entry } = resolveCommitMsgHook(root);
     const configPath = hooksConfigFileFor(dbPath);
     if (fs.existsSync(configPath)) {
       readProjectHooksConfig(dbPath, { strict: true });
@@ -217,12 +227,12 @@ export function runHooks(args: string[]): void {
     console.log(`core.hooksPath: ${hooksPath === undefined ? "не задан (Git default)" : JSON.stringify(hooksPath)}`);
     if (block) {
       fs.chmodSync(hook, entry!.mode | 0o111);
-      writeProjectHooksConfig(dbPath, { commitMsg: true }, { createDir: explicitDb !== undefined });
+      writeProjectHooksConfig(dbPath, { commitMsg: true }, { createDir: false });
       console.log("megamemory: блок уже установлен, повторного добавления нет.");
       return;
     }
     const result = upsertBlock(hook, COMMIT_MSG_SPEC);
-    writeProjectHooksConfig(dbPath, { commitMsg: true }, { createDir: explicitDb !== undefined });
+    writeProjectHooksConfig(dbPath, { commitMsg: true }, { createDir: false });
     if (result.hadForeignBytes) {
       console.log("Предупреждение: блок дописан после чужого хука; ранний exit/exec может обойти проверку memory:.");
     }
@@ -231,6 +241,7 @@ export function runHooks(args: string[]): void {
   }
 
   if (action === "uninstall") {
+    const { hook, hooksPath, entry } = resolveCommitMsgHook(root);
     const configPath = hooksConfigFileFor(dbPath);
     if (fs.existsSync(configPath)) {
       readProjectHooksConfig(dbPath, { strict: true });
@@ -251,6 +262,7 @@ export function runHooks(args: string[]): void {
 
   const syncTargets = targets.filter((t): t is SyncHookGroup => t !== "commit-msg");
   const wantCommitMsg = targets.includes("commit-msg");
+  const commitMsgInfo = wantCommitMsg ? resolveCommitMsgHook(root) : undefined;
 
   if (action === "enable") {
     const configPath = hooksConfigFileFor(dbPath);
@@ -258,8 +270,8 @@ export function runHooks(args: string[]): void {
       readProjectHooksConfig(dbPath, { strict: true });
     }
     // Pre-validate commit-msg before touching sync hooks so enable is atomic on format errors.
-    if (wantCommitMsg) {
-      validateBlockTarget(hook, COMMIT_MSG_SPEC);
+    if (wantCommitMsg && commitMsgInfo) {
+      validateBlockTarget(commitMsgInfo.hook, COMMIT_MSG_SPEC);
     }
 
     if (syncTargets.length > 0) {
@@ -287,16 +299,16 @@ export function runHooks(args: string[]): void {
       }
     }
 
-    if (wantCommitMsg) {
-      const res = upsertBlock(hook, COMMIT_MSG_SPEC);
-      writeProjectHooksConfig(dbPath, { commitMsg: true }, { createDir: explicitDb !== undefined });
+    if (wantCommitMsg && commitMsgInfo) {
+      const res = upsertBlock(commitMsgInfo.hook, COMMIT_MSG_SPEC);
+      writeProjectHooksConfig(dbPath, { commitMsg: true }, { createDir: false });
       if (res.hadForeignBytes && res.status === "installed") {
         console.log("Предупреждение: блок дописан после чужого хука; ранний exit/exec может обойти проверку memory:.");
       }
       console.log(
         res.status === "already_present"
-          ? `Хук commit-msg: уже установлен (${hook})`
-          : `Хук commit-msg: установлен (${hook})`,
+          ? `Хук commit-msg: уже установлен (${commitMsgInfo.hook})`
+          : `Хук commit-msg: установлен (${commitMsgInfo.hook})`,
       );
     }
     return;
@@ -307,8 +319,8 @@ export function runHooks(args: string[]): void {
   if (fs.existsSync(configPath)) {
     readProjectHooksConfig(dbPath, { strict: true });
   }
-  if (wantCommitMsg && entry) {
-    readBlock(fs.readFileSync(hook), COMMIT_MSG_SPEC);
+  if (wantCommitMsg && commitMsgInfo?.entry) {
+    readBlock(fs.readFileSync(commitMsgInfo.hook), COMMIT_MSG_SPEC);
   }
 
   if (syncTargets.length > 0) {
@@ -327,13 +339,13 @@ export function runHooks(args: string[]): void {
     }
   }
 
-  if (wantCommitMsg) {
-    const res = removeBlock(hook, COMMIT_MSG_SPEC);
+  if (wantCommitMsg && commitMsgInfo) {
+    const res = removeBlock(commitMsgInfo.hook, COMMIT_MSG_SPEC);
     writeProjectHooksConfig(dbPath, { commitMsg: false }, { onlyIfExists: true });
     console.log(
       res.status === "removed"
-        ? `Хук commit-msg: удалён (${hook})`
-        : `Хук commit-msg: отсутствует (${hook})`,
+        ? `Хук commit-msg: удалён (${commitMsgInfo.hook})`
+        : `Хук commit-msg: отсутствует (${commitMsgInfo.hook})`,
     );
   }
 }

@@ -18,7 +18,7 @@
 | `megamemory sync status [--repo PATH] [--db PATH]` | readonly | Показывает пути, git-состояние `shared.db`, хуки по группам (`save`, `merge`, `push`) и расхождения; никогда не пишет в `meta`, `timeline` и `usage`. |
 | `megamemory sync pull --dry-run` / `sync push --dry-run` | источник не меняется | Печатает план изменений (узлы, рёбра, конфликты), не меняя живую базу, `base.db`, `shared.db` и резервные копии (`sync pull --dry-run` откатывает транзакцию). |
 | `megamemory hooks status [--repo PATH] [--db PATH]` | readonly (БД не открывается) | Проверяет `.git/hooks` (или `core.hooksPath`) и `megamemory.config.json`; не открывает SQLite и не создаёт `.megamemory/`. |
-| `megamemory sync hook-run push --db <путь>` (хук `pre-push`) | readonly | Сравнивает таблицы знания живой БД и `base.db` через временные копии и вызывает `git status --porcelain`; не меняет живую БД, `base.db`, `shared.db` и состояние git. |
+| `megamemory sync hook-run push --db <путь>` (хук `pre-push`) | readonly (`PRAGMA query_only = ON`) | Сравнивает таблицы знания живой БД и `base.db` в readonly-режиме (включая закоммиченные WAL-фреймы) и вызывает `git status --porcelain`; не меняет живую БД, `base.db`, `shared.db` и состояние git. |
 | тестовый доступ внутри `MEGAMEMORY_FIXTURES_DIR` | только readonly | Тестовый guard отклоняет RW-открытие `KnowledgeDB` до создания соединения. |
 
 Snapshot-dry-run — не переиспользуемая транзакция и не обещание о следующем
