@@ -6,8 +6,8 @@ exports[`buildHelp — --db как глобальная опция (2.1.4) > с�
 Commands:
   (no command)    Start the MCP stdio server (invoked by your editor; global database/repository options apply)
   install         Configure integrations [--target NAME[,NAME...]]; default: interactive
-  hooks           Manage the local commit-msg memory gate install|uninstall|status [--repo PATH]; default: current directory; no database, no network
-  sync            Sync the live database via tracked shared.db init|pull|push|status|uninstall [--repo PATH] [--dry-run] [--quiet] [--resolve-conflict] [--adopt-base]; --db PATH
+  hooks           Manage per-project git hooks (all off by default) enable|disable <save|merge|push|commit-msg|sync|all> | status | install|uninstall [--repo PATH] [--db PATH]
+  sync            Sync the live database via tracked shared.db init [--hooks [save,merge,push|sync|all|none]]|pull|push|status|uninstall|hook-run [--repo PATH] [--dry-run] [--quiet] [--resolve-conflict] [--adopt-base]; --db PATH
   serve           Start the loopback-only web explorer [--port PORT] [--host HOST]; --db PATH
   stats           Show graph statistics [--prune] [--funnel] [--health] [--window 7d|30d|all] [--json]; --db PATH
   merge           Merge databases <FILE1> <FILE2> [--into FILE] [--base FILE] [--left-label NAME] [--right-label NAME]

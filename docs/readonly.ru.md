@@ -15,8 +15,10 @@
 | `megamemory expire` без `--apply` | readonly | Проверяет каждый id и печатает замену срока. `--apply` открывает RW и атомарно повторно проверяет, обновляет весь batch и добавляет одну строгую запись timeline. |
 | `megamemory migrate --dry-run` (также по умолчанию без `--apply`) | источник не меняется | Делает согласованный снимок `VACUUM INTO` с закоммиченными WAL-фреймами; запускает настоящий apply-путь на одноразовой копии; сравнивает fingerprint source main + `-wal` до/после. |
 | `megamemory repair-ids --dry-run` (также по умолчанию без `--apply`) | источник не меняется | Использует ту же границу снимка/fingerprint и строит план на копии. |
-| `megamemory sync status [--repo PATH]` | readonly | Показывает пути, git-состояние `shared.db`, хуки и расхождения; никогда не пишет в `meta`, `timeline` и `usage`. |
+| `megamemory sync status [--repo PATH] [--db PATH]` | readonly | Показывает пути, git-состояние `shared.db`, хуки по группам (`save`, `merge`, `push`) и расхождения; никогда не пишет в `meta`, `timeline` и `usage`. |
 | `megamemory sync pull --dry-run` / `sync push --dry-run` | источник не меняется | Печатает план изменений (узлы, рёбра, конфликты), не меняя живую базу, `base.db`, `shared.db` и резервные копии (`sync pull --dry-run` откатывает транзакцию). |
+| `megamemory hooks status [--repo PATH] [--db PATH]` | readonly (БД не открывается) | Проверяет `.git/hooks` (или `core.hooksPath`) и `megamemory.config.json`; не открывает SQLite и не создаёт `.megamemory/`. |
+| `megamemory sync hook-run push --db <путь>` (хук `pre-push`) | readonly (`PRAGMA query_only = ON`) | Сравнивает таблицы знания живой БД и `base.db` в readonly-режиме (включая закоммиченные WAL-фреймы) и вызывает `git status --porcelain`; не меняет живую БД, `base.db`, `shared.db` и состояние git. |
 | тестовый доступ внутри `MEGAMEMORY_FIXTURES_DIR` | только readonly | Тестовый guard отклоняет RW-открытие `KnowledgeDB` до создания соединения. |
 
 Snapshot-dry-run — не переиспользуемая транзакция и не обещание о следующем
@@ -46,9 +48,19 @@ unresolved. Полная и автоматическая миграции так
 - `sync pull` (без `--dry-run`) применяет `shared.db` в живую базу одной
   транзакцией `BEGIN IMMEDIATE` (делает резервную копию и обновляет
   `base.db`); `sync push` (без `--dry-run`) пишет `shared.db` и `base.db`;
-  `sync init` обновляет `.gitignore`/`.gitattributes`, ставит хуки и при
-  отсутствии `shared.db` создаёт первый снимок; `sync uninstall` снимает
-  управляемые блоки и созданные файлы хуков (файлы баз не трогает).
+  `sync hook-run save` (`pre-commit`) пишет `shared.db` и `base.db` (при
+  `live != base`) и добавляет `shared.db` в индекс через `git add`;
+  `sync hook-run merge` делегирует в `sync pull --quiet`; `sync init` обновляет
+  `.gitignore`/`.gitattributes`, при отсутствии `shared.db` создаёт первый
+  снимок и ставит/обновляет git-хуки только при переданном `--hooks` или для
+  групп, уже включённых в `megamemory.config.json`; `sync uninstall` снимает
+  управляемые блоки и созданные файлы хуков этого проекта и сбрасывает
+  `save`/`merge`/`push` в `false` в `megamemory.config.json` (не трогая
+  `commit_msg` и файлы баз);
+- `hooks enable|disable` (и `hooks install|uninstall`) редактируют файлы хуков в
+  `.git/hooks` (или `core.hooksPath`) и `<dbDir>/megamemory.config.json`, не
+  записывая в SQLite (`install`/`uninstall`/`disable` в пустом репозитории без
+  `.megamemory/` не создают каталог).
 
 `help`, `--version` и `guide` базу не открывают. `install` меняет профили
 клиентов, а не `knowledge.db`.

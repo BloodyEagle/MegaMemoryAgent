@@ -1,15 +1,18 @@
-import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { valueFlag } from "./cli-flags.js";
 import { resolveDbPath } from "./db-path.js";
-import { syncPull, syncPush, syncStatus } from "./sync.js";
-import { inspectSyncHooks, syncInit, syncUninstall } from "./sync-init.js";
+import { parseHookTargets, SYNC_HOOK_GROUPS, type SyncHookGroup } from "./hooks-config.js";
+import { syncHookRun, syncPull, syncPush, syncStatus } from "./sync.js";
+import { inspectProjectHooks, syncInit, syncUninstall } from "./sync-init.js";
 
-const KNOWN_SUBCOMMANDS = new Set(["init", "pull", "push", "status", "uninstall"]);
+const KNOWN_SUBCOMMANDS = new Set(["init", "pull", "push", "status", "uninstall", "hook-run"]);
+const KNOWN_HOOK_RUN_GROUPS = new Set<SyncHookGroup>(SYNC_HOOK_GROUPS);
 
 function parseSyncArgs(args: string[]): {
   subcommand: string;
+  hookRunGroup?: SyncHookGroup;
   repo?: string;
+  hooksFlag?: SyncHookGroup[];
   dryRun: boolean;
   quiet: boolean;
   resolveConflict: boolean;
@@ -22,6 +25,8 @@ function parseSyncArgs(args: string[]): {
   let quiet = false;
   let resolveConflict = false;
   let adoptBase = false;
+  let hooksFlagSeen = false;
+  let hooksFlagValue: string | undefined;
   const positional: string[] = [];
 
   for (let i = 0; i < args.length; i++) {
@@ -31,6 +36,38 @@ function parseSyncArgs(args: string[]): {
       continue;
     }
     if (token.startsWith("--repo=") || token.startsWith("--db=")) continue;
+    if (token === "--hooks") {
+      if (hooksFlagSeen) {
+        throw new Error("megamemory sync: флаг --hooks можно указать только один раз.");
+      }
+      hooksFlagSeen = true;
+      const next = args[i + 1];
+      const nextIsHooksValueBeforeInit =
+        positional.length === 0 && next !== undefined && KNOWN_SUBCOMMANDS.has(next) && args[i + 2] === "init";
+      if (
+        next !== undefined
+        && !next.startsWith("-")
+        && (positional.length > 0 || !KNOWN_SUBCOMMANDS.has(next) || nextIsHooksValueBeforeInit)
+      ) {
+        hooksFlagValue = next;
+        i++;
+      } else {
+        hooksFlagValue = "all";
+      }
+      continue;
+    }
+    if (token.startsWith("--hooks=")) {
+      if (hooksFlagSeen) {
+        throw new Error("megamemory sync: флаг --hooks можно указать только один раз.");
+      }
+      hooksFlagSeen = true;
+      const val = token.slice("--hooks=".length);
+      if (val.trim() === "") {
+        throw new Error("megamemory sync: флаг --hooks= задан без значения (укажи save,merge,push|sync|all|none).");
+      }
+      hooksFlagValue = val;
+      continue;
+    }
     if (token === "--dry-run") {
       dryRun = true;
       continue;
@@ -53,14 +90,29 @@ function parseSyncArgs(args: string[]): {
     positional.push(token);
   }
 
-  if (positional.length !== 1 || !KNOWN_SUBCOMMANDS.has(positional[0])) {
-    throw new Error(
-      "Использование: megamemory sync init|pull|push|status|uninstall "
-      + "[--repo PATH] [--db PATH] [--dry-run] [--quiet] [--resolve-conflict] [--adopt-base].",
-    );
+  const usage =
+    "Использование: megamemory sync init|pull|push|status|uninstall|hook-run "
+    + "[--repo PATH] [--db PATH] [--hooks [TARGETS]] [--dry-run] [--quiet] [--resolve-conflict] [--adopt-base].";
+
+  if (positional.length === 0 || !KNOWN_SUBCOMMANDS.has(positional[0])) {
+    throw new Error(usage);
   }
 
   const subcommand = positional[0];
+  let hookRunGroup: SyncHookGroup | undefined;
+
+  if (subcommand === "hook-run") {
+    if (positional.length !== 2 || !KNOWN_HOOK_RUN_GROUPS.has(positional[1] as SyncHookGroup)) {
+      throw new Error("Использование: megamemory sync hook-run save|merge|push [--db PATH] [--repo PATH].");
+    }
+    hookRunGroup = positional[1] as SyncHookGroup;
+  } else if (positional.length !== 1) {
+    throw new Error(usage);
+  }
+
+  if (hooksFlagSeen && subcommand !== "init") {
+    throw new Error(`megamemory sync ${subcommand}: флаг --hooks допустим только для sync init.`);
+  }
   if ((resolveConflict || adoptBase || quiet) && subcommand !== "pull") {
     throw new Error(`megamemory sync ${subcommand}: флаги --quiet/--resolve-conflict/--adopt-base допустимы только для sync pull.`);
   }
@@ -68,7 +120,24 @@ function parseSyncArgs(args: string[]): {
     throw new Error(`megamemory sync ${subcommand}: флаг --dry-run допустим только для sync pull и sync push.`);
   }
 
-  return { subcommand, repo, dryRun, quiet, resolveConflict, adoptBase };
+  let hooksFlag: SyncHookGroup[] | undefined;
+  if (hooksFlagSeen) {
+    hooksFlag = parseHookTargets([hooksFlagValue ?? "all"], {
+      syncOnly: true,
+      allowNone: true,
+    }) as SyncHookGroup[];
+  }
+
+  return { subcommand, hookRunGroup, repo, hooksFlag, dryRun, quiet, resolveConflict, adoptBase };
+}
+
+function resolveCliSyncDbPath(args: string[], repo?: string): string {
+  const explicitDb = valueFlag(args, "--db");
+  const envDb = process.env.MEGAMEMORY_DB_PATH?.trim();
+  if (!explicitDb && !envDb && repo) {
+    return path.join(path.resolve(repo), ".megamemory", "knowledge.db");
+  }
+  return resolveDbPath(args, { allowCreate: true });
 }
 
 /**
@@ -79,26 +148,45 @@ export async function runSync(args: string[]): Promise<void> {
   const parsed = parseSyncArgs(args);
 
   if (parsed.subcommand === "init") {
-    // S4e #2: resolve live DB through the standard resolver (--db -> MEGAMEMORY_DB_PATH -> cwd),
-    // unless --repo was passed without --db/env (in which case default to <repo>/.megamemory/knowledge.db).
     const explicitDb = valueFlag(args, "--db");
     const envDb = process.env.MEGAMEMORY_DB_PATH?.trim();
     const dbPath = !explicitDb && !envDb && parsed.repo
       ? path.join(path.resolve(parsed.repo), ".megamemory", "knowledge.db")
       : resolveDbPath(args, { allowCreate: true });
     const repoPath = parsed.repo ? path.resolve(parsed.repo) : undefined;
-    const res = syncInit({ repoPath, dbPath });
+    const res = syncInit({
+      repoPath,
+      dbPath,
+      hooks: parsed.hooksFlag !== undefined ? parsed.hooksFlag : "preserve",
+    });
     const statusLabel = (s: "installed" | "updated" | "already_present"): string =>
       s === "installed" ? "блок добавлен" : s === "updated" ? "блок обновлён" : "уже настроен";
-    const hookStatusLabel = (s: "installed" | "updated" | "already_present"): string =>
-      s === "installed" ? "установлен" : s === "updated" ? "обновлён" : "уже установлен";
+    const hookStatusLabel = (s: "installed" | "updated" | "already_present" | "removed" | "absent"): string =>
+      s === "installed"
+        ? "установлен"
+        : s === "updated"
+          ? "обновлён"
+          : s === "already_present"
+            ? "уже установлен"
+            : s === "removed"
+              ? "удалён"
+              : "отсутствует";
     console.log(`Репозиторий: ${res.repoRoot}`);
     console.log(`База (rel):  ${res.relDbPath}`);
     console.log(`core.hooksPath: ${res.hooksDirNote}`);
     console.log(`.gitignore: ${statusLabel(res.gitignoreStatus)}`);
     console.log(`.gitattributes: ${statusLabel(res.gitattributesStatus)}`);
-    for (const [name, info] of Object.entries(res.hooks)) {
-      console.log(`Хук ${name}: ${hookStatusLabel(info.status)} (${info.path})`);
+    if (res.enabledGroups.length === 0 && Object.keys(res.hooks).length === 0) {
+      const dbHint = res.relDbPath === ".megamemory/knowledge.db" ? "" : ` --db ${res.relDbPath}`;
+      console.log(`Хуки git: отключены по умолчанию (включить: megamemory hooks enable save,merge,push${dbHint})`);
+    } else {
+      for (const [name, info] of Object.entries(res.hooks)) {
+        if (!info) continue;
+        console.log(`Хук ${name}: ${hookStatusLabel(info.status)} (${info.path})`);
+      }
+      if (res.enabledGroups.length === 0) {
+        console.log("Хуки git: все sync-хуки отключены для этого проекта.");
+      }
     }
     if (res.snapshotAction === "created") {
       console.log(`Создан первый снимок: ${res.sharedPath}`);
@@ -113,8 +201,16 @@ export async function runSync(args: string[]): Promise<void> {
 
   if (parsed.subcommand === "uninstall") {
     const repoPath = parsed.repo ? path.resolve(parsed.repo) : process.cwd();
-    const res = syncUninstall(repoPath);
+    const explicitDb = valueFlag(args, "--db");
+    const envDb = process.env.MEGAMEMORY_DB_PATH?.trim();
+    const dbPath = explicitDb
+      ? path.resolve(explicitDb)
+      : envDb && !parsed.repo
+        ? path.resolve(envDb)
+        : undefined;
+    const res = syncUninstall(repoPath, dbPath);
     console.log(`Репозиторий: ${res.repoRoot}`);
+    console.log(`Проект (rel): ${res.relDir}`);
     for (const [name, st] of Object.entries(res.hooks)) {
       console.log(`Хук ${name}: ${st === "removed" ? "удалён" : "отсутствует"}`);
     }
@@ -124,24 +220,22 @@ export async function runSync(args: string[]): Promise<void> {
     return;
   }
 
-  const explicitDb = valueFlag(args, "--db");
-  const envDb = process.env.MEGAMEMORY_DB_PATH?.trim();
-  let dbPath: string;
-  if (!explicitDb && !envDb && parsed.repo) {
-    // Plan 44 (P2-3): honor --repo when --db and MEGAMEMORY_DB_PATH are not explicitly set.
-    const probe = spawnSync("git", ["rev-parse", "--show-toplevel"], {
-      cwd: path.resolve(parsed.repo),
-      encoding: "utf8",
-      shell: false,
-      timeout: 30_000,
-      windowsHide: true,
-    });
-    const baseDir = probe.status === 0 && probe.stdout.trim()
-      ? probe.stdout.trim()
-      : path.resolve(parsed.repo);
-    dbPath = path.join(baseDir, ".megamemory", "knowledge.db");
-  } else {
-    dbPath = resolveDbPath(args, { allowCreate: true });
+  const dbPath = resolveCliSyncDbPath(args, parsed.repo);
+
+  if (parsed.subcommand === "hook-run") {
+    const group = parsed.hookRunGroup!;
+    if (group === "merge") {
+      try {
+        await syncHookRun({ group, dbPath, repoPath: parsed.repo });
+      } catch (err) {
+        console.error(
+          `megamemory: sync pull не удался — ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      return;
+    }
+    await syncHookRun({ group, dbPath, repoPath: parsed.repo });
+    return;
   }
 
   if (parsed.subcommand === "pull") {
@@ -222,7 +316,10 @@ export async function runSync(args: string[]): Promise<void> {
 
   // subcommand === "status"
   const report = syncStatus(dbPath, parsed.repo);
-  const hooks = inspectSyncHooks(parsed.repo ?? report.git.repoRoot ?? process.cwd());
+  const hooks = inspectProjectHooks({
+    repoPath: parsed.repo ?? report.git.repoRoot ?? process.cwd(),
+    dbPath,
+  });
   console.log(`Живая база:  ${report.paths.livePath} (${report.exists.live ? "есть" : "нет"})`);
   console.log(`Снимок:      ${report.paths.sharedPath} (${report.exists.shared ? "есть" : "нет"})`);
   console.log(`Предок base: ${report.paths.basePath} (${report.exists.base ? "есть" : "нет"})`);
@@ -232,25 +329,42 @@ export async function runSync(args: string[]): Promise<void> {
     console.log("Git:         не git-репозиторий");
   }
   if (hooks.inRepo) {
-    const hookNames = ["post-merge", "post-rewrite", "post-checkout"] as const;
-    const hookSummary = hookNames
-      .map((name) => `${name}=${hooks.hooks[name]?.installed ? "ok" : "нет"}`)
+    const groupSummary = SYNC_HOOK_GROUPS
+      .map((g) => {
+        const info = hooks.groups[g];
+        if (info.mismatch !== "none") return `${g}=рассинхрон`;
+        if (info.configured && info.legacyBlock) return `${g}=legacy`;
+        if (info.configured && info.installed) return `${g}=включён (ok)`;
+        return `${g}=отключён`;
+      })
       .join(", ");
-    console.log(`Хуки:        ${hookSummary}`);
+    console.log(`Хуки:        ${groupSummary}`);
     console.log(`Блоки:       .gitignore=${hooks.gitignoreBlock ? "ok" : "нет"}, .gitattributes=${hooks.gitattributesBlock ? "ok" : "нет"}`);
 
-    // S4d / S4e #5: warn when baked hook paths are missing or the hook block is outdated.
+    if (hooks.configError) {
+      console.log(`Предупреждение конфига хуков: ${hooks.configError}`);
+    }
+
     const hookWarnings: string[] = [];
-    for (const name of hookNames) {
-      const h = hooks.hooks[name];
+    for (const g of SYNC_HOOK_GROUPS) {
+      const info = hooks.groups[g];
+      if (info.mismatch === "block_without_config") {
+        hookWarnings.push(`${g}: блок в .git/hooks, но отключён в конфиге (enable/disable ${g})`);
+      } else if (info.mismatch === "config_without_block") {
+        hookWarnings.push(`${g}: включён в конфиге, но блок отсутствует (enable ${g})`);
+      } else if (info.legacyBlock) {
+        hookWarnings.push(`${g}: устаревший legacy-блок (enable ${g})`);
+      }
+    }
+    for (const [name, h] of Object.entries(hooks.hooks)) {
       if (!h?.installed) continue;
-      if (h.outdated) hookWarnings.push(`${name}: устаревший блок хука`);
+      if (h.outdated && !h.legacyBlock) hookWarnings.push(`${name}: устаревший блок хука`);
       if (h.missingNode) hookWarnings.push(`${name}: не найден node (${h.bakedNode})`);
       if (h.missingEntry) hookWarnings.push(`${name}: не найден entry (${h.bakedEntry})`);
       if (h.missingDb) hookWarnings.push(`${name}: не найдена база (${h.bakedDb})`);
     }
     if (hookWarnings.length > 0) {
-      console.log(`Предупреждение хуков: ${hookWarnings.join("; ")} — повтори megamemory sync init.`);
+      console.log(`Предупреждение хуков: ${hookWarnings.join("; ")} — выполни megamemory hooks enable/disable или sync init.`);
     }
   }
   if (report.localVsBase) {

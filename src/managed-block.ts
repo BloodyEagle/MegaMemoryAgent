@@ -151,6 +151,34 @@ export function validateBlockTarget(filePath: string, spec: ManagedBlockSpec): v
   }
 }
 
+function isMarkerAfterBoundary(bytes: Buffer, afterIdx: number, isStart: boolean, suffixFirstByte: number): boolean {
+  if (afterIdx >= bytes.length) return true;
+  const b = bytes[afterIdx];
+  if (b === 10 || b === 13) return true;
+  if (isStart && (b === 32 || (suffixFirstByte !== -1 && b === suffixFirstByte))) return true;
+  return false;
+}
+
+function findMarkerOccurrences(
+  bytes: Buffer,
+  marker: string,
+  isStart: boolean,
+  suffixFirstByte = -1,
+): number[] {
+  const markerBuf = Buffer.from(marker, "utf8");
+  const hits: number[] = [];
+  let from = 0;
+  while (from < bytes.length) {
+    const idx = bytes.indexOf(markerBuf, from);
+    if (idx === -1) break;
+    if (isMarkerAfterBoundary(bytes, idx + markerBuf.length, isStart, suffixFirstByte)) {
+      hits.push(idx);
+    }
+    from = idx + 1;
+  }
+  return hits;
+}
+
 /**
  * Locate and validate a managed block inside raw file bytes.
  * @param bytes Raw file contents.
@@ -163,20 +191,18 @@ export function readBlock(bytes: Buffer, spec: ManagedBlockSpec): ManagedBlock |
     throw new Error(`${prefix}: повреждённый или повторяющийся managed block; файл не изменён.`);
   };
 
-  const start = bytes.indexOf(spec.startMarker);
-  const stop = bytes.indexOf(spec.endMarker);
-  if (start === -1 && stop === -1) return undefined;
-  if (
-    start === -1
-    || stop <= start
-    || bytes.indexOf(spec.startMarker, start + 1) !== -1
-    || bytes.indexOf(spec.endMarker, stop + 1) !== -1
-  ) {
+  const startSuffix = spec.startSuffix ?? DEFAULT_START_SUFFIX;
+  const suffixFirstByte = startSuffix.length > 0 ? Buffer.from(startSuffix, "utf8")[0] : -1;
+  const startHits = findMarkerOccurrences(bytes, spec.startMarker, true, suffixFirstByte);
+  const stopHits = findMarkerOccurrences(bytes, spec.endMarker, false);
+  if (startHits.length === 0 && stopHits.length === 0) return undefined;
+  if (startHits.length !== 1 || stopHits.length !== 1 || stopHits[0] <= startHits[0]) {
     return fail();
   }
+  const start = startHits[0];
+  const stop = stopHits[0];
   if (start > 0 && bytes[start - 1] !== 10) return fail();
 
-  const startSuffix = spec.startSuffix ?? DEFAULT_START_SUFFIX;
   const openBase = `${spec.startMarker}${startSuffix}`;
   const openBaseLen = Buffer.byteLength(openBase);
   if (!bytes.subarray(start, start + openBaseLen).equals(Buffer.from(openBase))) return fail();

@@ -15,8 +15,10 @@ from a read-only `KnowledgeDB`, and what happens on a schema mismatch.
 | `megamemory expire` without `--apply` | read-only | Validates every ID and prints the replacement expiry. `--apply` opens RW and atomically rechecks, updates the whole batch, and appends one strict timeline entry. |
 | `megamemory migrate --dry-run` (also the default without `--apply`) | source unchanged | Takes a coherent `VACUUM INTO` snapshot, including committed WAL frames; runs the real apply path on the disposable copy; fingerprints source main + `-wal` before/after. |
 | `megamemory repair-ids --dry-run` (also the default without `--apply`) | source unchanged | Uses the same snapshot/fingerprint boundary and plans on the copy. |
-| `megamemory sync status [--repo PATH]` | read-only | Reports paths, git state of `shared.db`, hooks, and divergence; never writes to `meta`, `timeline`, or `usage`. |
+| `megamemory sync status [--repo PATH] [--db PATH]` | read-only | Reports paths, git state of `shared.db`, per-group hooks (`save`, `merge`, `push`), and divergence; never writes to `meta`, `timeline`, or `usage`. |
 | `megamemory sync pull --dry-run` / `sync push --dry-run` | source unchanged | Prints the planned node/edge/conflict summary without writing to the live database, `base.db`, `shared.db`, or backups (`sync pull --dry-run` rolls back its transaction). |
+| `megamemory hooks status [--repo PATH] [--db PATH]` | read-only (no DB open) | Inspects `.git/hooks` (or `core.hooksPath`) and `megamemory.config.json`; never opens SQLite or creates `.megamemory/`. |
+| `megamemory sync hook-run push --db <path>` (`pre-push` hook) | read-only (`PRAGMA query_only = ON`) | Compares knowledge tables of live DB vs `base.db` in read-only mode (including committed WAL frames) and runs `git status --porcelain`; never modifies the live DB, `base.db`, `shared.db`, or git state. |
 | test access below `MEGAMEMORY_FIXTURES_DIR` | read-only only | The test guard rejects an RW `KnowledgeDB` open before a connection is created. |
 
 A snapshot dry-run is not a reusable transaction or a promise about a later
@@ -46,9 +48,18 @@ read-only:
 - `sync pull` (without `--dry-run`) applies `shared.db` into the live database
   in one `BEGIN IMMEDIATE` transaction (writing a pre-sync backup and updating
   `base.db`); `sync push` (without `--dry-run`) writes `shared.db` and
-  `base.db`; `sync init` edits `.gitignore`/`.gitattributes`, installs hooks,
-  and may create the initial `shared.db`; `sync uninstall` removes managed
-  blocks and created hook files (leaving database files untouched).
+  `base.db`; `sync hook-run save` (`pre-commit`) writes `shared.db` and
+  `base.db` (when `live != base`) and stages `shared.db` via `git add`;
+  `sync hook-run merge` delegates to `sync pull --quiet`; `sync init` edits
+  `.gitignore`/`.gitattributes`, may create the initial `shared.db`, and
+  installs/updates git hooks only when `--hooks` is passed or groups are already
+  enabled in `megamemory.config.json`; `sync uninstall` removes this project's
+  managed blocks and hook files and resets `save`/`merge`/`push` to `false` in
+  `megamemory.config.json` (leaving `commit_msg` and database files untouched);
+- `hooks enable|disable` (and `hooks install|uninstall`) edit hook files in
+  `.git/hooks` (or `core.hooksPath`) and `<dbDir>/megamemory.config.json`
+  without writing to SQLite (`install`/`uninstall`/`disable` on an empty repo
+  without `.megamemory/` do not create the directory).
 
 Commands such as `help`, `--version`, and `guide` do not open a database.
 `install` edits client profiles rather than `knowledge.db`.

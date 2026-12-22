@@ -864,7 +864,7 @@ collapsed-локаторами с зависимыми выводами (`meta.a
 | Команда | Назначение |
 |---|---|
 | `megamemory install [--target kilo\|zcode]` | Настроить MCP-клиент; Kilo: новый JSONC/legacy и `--dry-run`/`--global`/`--link`; ZCode: глобальный `config.json` + prompt hook с `--dry-run`/`--global`, `--uninstall` снимает только хук |
-| `megamemory hooks install\|uninstall\|status [--repo PATH]` | Управлять необязательным локальным `commit-msg`-гейтом строки `memory:`; по умолчанию текущий каталог, без базы и сети |
+| `megamemory hooks enable\|disable\|status\|install\|uninstall [--repo PATH] [--db PATH]` | Попроектное управление git-хуками (`save`, `merge`, `push`, `commit-msg`, алиасы `sync` и `all`), по умолчанию все отключены; `install`/`uninstall` сохраняют быстрый путь для `commit-msg` (без базы и сети) |
 | `megamemory serve [--port N]` | Веб-обозреватель: граф, поиск, карточки узлов, панель Tokens, вкладка consolidate. **Только loopback** (`127.0.0.1`, IPv6: `--host ::1`) — локальный инструмент для человека, не сетевой сервис |
 | `megamemory migrate [--dry-run\|--apply]` | Обновить сырую базу upstream v1.6.2 или починить fork-объекты миграции; dry-run работает на одноразовом согласованном снимке, apply делает бэкап и пишет |
 | `megamemory repair-ids [--dry-run\|--apply]` | Пересобрать пустые/оканчивающиеся `/` id и затронутые id потомков; dry-run использует одноразовый снимок, apply атомарен |
@@ -881,7 +881,7 @@ collapsed-локаторами с зависимыми выводами (`meta.a
 | `megamemory expire --scan [--json] [--repo PATH]` | Read-only обзор кандидатов на expiry; `--json` печатает версионный отчёт для пути применения через `--report`; `--scan --apply` запрещён |
 | `megamemory telemetry-report [--file PATH] [--tariff-version VER] [--json]` | Офлайн-агрегат локальной J0-телеметрии JSONL (без базы и сети): вызовы/исходы, latency p50/p95, категории записей памяти. Провайдерские токены и деньги появляются только из реально переданного клиентом usage — иначе явный `unavailable` (не нули); см. [docs/telemetry.md](docs/telemetry.md) |
 | `megamemory merge`, `conflicts`, `resolve` | Двусторонний (или трёхсторонний с `--base`) merge графов между ветками |
-| `megamemory sync init\|pull\|push\|status\|uninstall` | Синхронизация графа знаний через git с отслеживаемым снимком `.megamemory/shared.db` и трёхсторонним in-place слиянием в живую базу |
+| `megamemory sync init [--hooks ...]\|pull\|push\|status\|uninstall` | Синхронизация графа знаний через git с отслеживаемым снимком `.megamemory/shared.db` и трёхсторонним in-place слиянием; `sync init` по умолчанию оставляет git-хуки отключёнными, пока не передан `--hooks` |
 
 ### Слияние двух баз
 
@@ -942,52 +942,88 @@ workflow-состояние проигравшей копии переезжаю
 в `.megamemory/backups/pre-sync-<время>.db` (игнорируется git, хранятся
 последние 5).
 
+**По умолчанию все git-хуки отключены.** `megamemory sync init` настраивает
+`.gitignore`/`.gitattributes` и создаёт первичный `shared.db`, не устанавливая и
+не включая git-хуки, пока вы явно не передадите `--hooks` или не включите их в
+`.megamemory/megamemory.config.json` этого проекта.
+
 **Рабочий процесс:**
 
 ```bash
-# 1. Первый участник в репозитории
-megamemory sync init [--repo PATH]   # управляемые блоки в .gitignore/.gitattributes, хуки, первый shared.db
+# 1. Первый участник в репозитории (ручной режим — git-хуки не ставятся)
+megamemory sync init [--repo PATH]   # управляемые блоки в .gitignore/.gitattributes, первый shared.db
 git add .gitignore .gitattributes .megamemory/shared.db
 git commit -m "chore: enable megamemory git sync"
 
-# 2. Перед коммитом своих изменений в знаниях
+# По желанию: включить попроектные git-хуки одной командой (или позже через `megamemory hooks enable`)
+megamemory sync init --hooks save,merge,push   # то же, что --hooks или --hooks=all; --hooks=none отключает все sync-хуки
+
+# 2. Ручной push перед коммитом изменений в знаниях (не нужен, если включён хук `save`)
 megamemory sync push [--dry-run]     # откажет, если shared.db расходится с base.db (сначала sync pull)
 git add .megamemory/shared.db && git commit -m "chore: sync knowledge graph"
 
 # 3. Коллега после git clone
-megamemory sync init
+megamemory sync init                 # или `megamemory sync init --hooks merge` для авто-pull при обновлениях из git
 megamemory sync pull                 # создаст живую базу, если её нет, и применит shared.db
 ```
 
 - **Коммитьте сразу после `sync push`.** Всегда коммитьте
   `.megamemory/shared.db` сразу после `sync push`, чтобы `base.db` и
   закоммиченный снимок оставались согласованными.
-- **Автоматический `pull` при обновлениях из git.** `sync init` ставит хуки
-  POSIX sh (`post-merge`, `post-rewrite`, `post-checkout` при смене ветки),
-  вызывающие `megamemory sync pull --quiet --db "<rel-db>"` после проверки, что
-  запечённые `node` и точка входа CLI существуют. Входящие таблицы знания
-  применяются в живую базу на месте одной транзакцией `BEGIN IMMEDIATE`:
-  запущенный MCP-сервер продолжает работать и видит новые узлы без перезапуска,
-  а локальные таблицы `meta`/`timeline`/`usage` не меняются. Хук всегда
-  завершается с кодом 0, чтобы сбой sync не ронял `git pull`; ручной
-  `megamemory sync pull` эквивалентен хуку. После смены версии `node` (например,
-  через nvm), переустановки пакета или очистки кеша npx хук выводит подсказку
-  (а `sync status` предупреждает); повторный `megamemory sync init` обновляет
-  запечённые пути на месте.
+- **Опциональные попроектные git-хуки (`save`, `merge`, `push`).** Каждый проект
+  (или подпроект монорепозитория) хранит локальный git-игнорируемый переключатель
+  в `<dbDir>/megamemory.config.json` в секции
+  `"hooks": { "save": false, "merge": false, "push": false, "commit_msg": false }`
+  (отсутствие файла или ключа означает `false`; соседние секции `provenance`,
+  `dedupe`, `expiry` сохраняются). Все три sync-хука — скрипты POSIX sh (LF),
+  вызывающие `megamemory sync hook-run <save|merge|push> --db "<rel-db>"`;
+  раннер сначала проверяет конфиг проекта и при `false` сразу завершается с
+  кодом `0`:
+  - **`save` (`pre-commit`):** если живая база изменилась относительно `base.db`
+    и `shared.db == base.db`, снимает `.megamemory/shared.db` (`syncPush`) и
+    добавляет его в индекс коммита (`git add -- <rel>/shared.db`). При
+    `live == base` и `shared.db == base.db` — быстрый no-op без лишнего шума в
+    git. Если `shared.db != base.db` (неслитые изменения из git), завершается с
+    кодом `1` без перезаписи `shared.db` (сначала выполните `megamemory sync pull`,
+    обход — `git commit --no-verify`).
+  - **`merge` (`post-merge`, `post-rewrite`, `post-checkout` при смене ветки `$3 = 1`):**
+    вызывает `sync pull --quiet`, применяя входящие таблицы знания в живую базу
+    на месте одной транзакцией `BEGIN IMMEDIATE` (запущенный MCP-сервер видит
+    новые узлы без перезапуска, локальные `meta`/`timeline`/`usage` не
+    меняются). Всегда возвращает `0`, чтобы сбой sync не ронял
+    `git pull`/`merge`/`rebase`/`checkout`; ручной `megamemory sync pull`
+    эквивалентен хуку.
+  - **`push` (`pre-push`):** readonly-гейт (не меняет БД и git, запускается с
+    `< /dev/null`, чтобы не забирать `stdin` у других хуков). Блокирует
+    `git push` с кодом `1` и точной командой исправления, если `shared.db` не
+    закоммичен или в живой базе есть неопубликованные знания относительно
+    `base.db` (обход — `git push --no-verify`).
+  - **Устаревшие запечённые пути (nvm / переустановка):** если запечённый `node`
+    или точка входа CLI больше не существуют, все три хука печатают
+    предупреждение в `stderr` и завершаются с кодом `0`, не блокируя работу с
+    git (`hooks status` и `sync status` показывают предупреждение). Повторный
+    `megamemory sync init` (без `--hooks`) обновляет запечённые пути только для
+    групп, уже включённых в `megamemory.config.json`, и не включает отключённые.
 - **Подпроекты монорепозиториев и защитные отказы.** Запуск `sync init` из
   подкаталога монорепозитория (либо с `--db` / `MEGAMEMORY_DB_PATH` на
-  подпроект) добавляет префикс `<rel>/` в блоки `.gitignore`/`.gitattributes` и
-  запекает `--db "<rel>/.megamemory/knowledge.db"` в хуки, чтобы `git pull` из
-  корня обновлял базу нужного подпроекта, не затрагивая остальные базы. До любой
-  записи `sync init` отказывает (код 1, файлы не меняются), если каталог базы
-  лежит вне рабочего дерева git (снимок `shared.db` нельзя отследить) либо один
-  из трёх файлов хуков отслеживается git (например, `.husky/` через
+  подпроект) использует маркеры с путём проекта
+  (`# >>> megamemory:sync:<relDir>` в `.gitignore`/`.gitattributes` и
+  `# >>> megamemory:hook:<group>:<relDir>` в `.git/hooks/*`) и проверяет, что
+  `<relDir>/megamemory.config.json` игнорируется git. Два подпроекта в одном
+  репозитории могут независимо включать и отключать свои `save`/`merge`/`push`
+  хуки, не перезаписывая друг друга. До любой записи `sync init` и
+  `hooks enable` отказывают (код 1, файлы не меняются), если каталог базы лежит
+  вне рабочего дерева git (снимок `shared.db` нельзя отследить) либо любой из
+  целевых файлов хуков отслеживается git (например, `.husky/` через
   `core.hooksPath`, так как машинозависимые пути нельзя коммитить).
-- **Проверка и удаление.** `megamemory sync status [--repo PATH]` показывает
-  пути, git-состояние `shared.db`, состояние хуков (включая проверку запечённых
-  путей `node`/`entry`/`db`) и расхождения (только чтение).
-  `megamemory sync uninstall [--repo PATH]` снимает только управляемые блоки и
-  созданные `sync init` файлы хуков, не трогая файлы баз.
+- **Проверка и удаление.** `megamemory sync status [--repo PATH] [--db PATH]`
+  показывает пути, git-состояние `shared.db`, состояние хуков по группам
+  (`save`, `merge`, `push`, включая проверку запечённых путей
+  `node`/`entry`/`db` и рассинхрон конфига с хуками) и расхождения (только
+  чтение). `megamemory sync uninstall [--repo PATH] [--db PATH]` снимает
+  управляемые sync-блоки этого проекта (включая legacy-блоки `v2.16.0`
+  `megamemory:sync`) и сбрасывает `save`/`merge`/`push` в `false` в
+  `megamemory.config.json`, не трогая `commit_msg` и файлы баз.
 - **Разрешение git-конфликта по `shared.db`.** Если `git merge` или
   `git rebase` остановился с бинарным конфликтом в `.megamemory/shared.db`,
   выполните:
@@ -1030,39 +1066,72 @@ megamemory sync pull                 # создаст живую базу, ес�
 
 ### Git-хуки
 
-Необязательная установка по явной команде владельца, отдельно от настройки
-MCP-клиента через `megamemory install`:
+Все git-хуки **отключены по умолчанию** в каждом проекте и управляются явно
+попроектно — отдельно от настройки MCP-клиента через `megamemory install`:
 
 ```bash
-megamemory hooks install [--repo PATH]     # по умолчанию текущий каталог
-megamemory hooks status [--repo PATH]
-megamemory hooks uninstall [--repo PATH]
+# Единое попроектное управление (группы: save, merge, push, commit-msg; алиасы: sync, all)
+megamemory hooks enable save,merge,push [--repo PATH] [--db PATH]
+megamemory hooks enable sync [--repo PATH] [--db PATH]   # алиас для save,merge,push
+megamemory hooks enable all [--repo PATH] [--db PATH]    # save,merge,push,commit-msg
+megamemory hooks disable push [--repo PATH] [--db PATH]
+megamemory hooks status [--repo PATH] [--db PATH]
+
+# Обратно совместимые команды только для commit-msg (без создания БД и .megamemory/)
+megamemory hooks install [--repo PATH]     # то же, что включить commit-msg
+megamemory hooks uninstall [--repo PATH]   # то же, что отключить commit-msg
+
+# Пример для монорепозитория: независимые политики хуков у двух подпроектов в одном репо
+megamemory hooks enable save,push --db packages/api/.megamemory/knowledge.db
+megamemory hooks enable merge     --db packages/web/.megamemory/knowledge.db
 ```
 
-- `install` добавляет один управляемый блок (`# >>> megamemory:commit-msg` …
-  `# <<< megamemory:commit-msg`) в `commit-msg` репозитория; повторная
-  установка не дублирует блок. Чужой код хука сохраняется (блок дописывается в
-  конец с предупреждением), `uninstall` удаляет только управляемый блок.
-  `core.hooksPath` учитывается, при необходимости каталог создаётся; `status`
-  показывает путь, переопределение и состояние установки.
-- Управляемый скрипт использует LF и POSIX sh, в том числе в Git for Windows.
-  Добавление блока в чужой хук допустимо только с распознанным shebang POSIX sh
-  и LF; BOM, CRLF в shebang, другой интерпретатор, символическая ссылка или
-  изменённый управляемый блок вызывают явный отказ, а не небезопасную
-  перезапись.
-- При staged-правках кода хук отклоняет коммит без строки `memory:`. Укажите
-  `memory: <id>` для реальных узлов, созданных или уточнённых по итогам работы,
-  либо `memory: нечего — <причина>`, если нового проверенного знания законно
-  нет. Чистое чтение и успешное переиспользование не требуют выдуманной записи.
+- **Четыре группы и два алиаса:**
+  - `save` (`pre-commit`) — автоматически снимает `.megamemory/shared.db` при
+    изменении живой БД и добавляет его в индекс коммита;
+  - `merge` (`post-merge`, `post-rewrite`, `post-checkout` при смене ветки) —
+    тихо запускает `sync pull` (всегда `exit 0`);
+  - `push` (`pre-push`) — readonly-гейт, блокирующий `git push` при
+    незакоммиченном `shared.db` или неопубликованных знаниях в живой БД;
+  - `commit-msg` — локальная проверка строки `memory:` для staged-правок кода;
+  - алиасы: `sync` = `save,merge,push`, `all` = `save,merge,push,commit-msg`.
+- **Попроектный конфиг и двойной замок `disable`.** Состояние переключателей
+  хранится локально в `<dbDir>/megamemory.config.json` (игнорируется git) в
+  секции `"hooks"`. `disable` одновременно удаляет управляемый блок этого
+  проекта из `.git/hooks/*` и записывает `false` в `megamemory.config.json` (на
+  пустом репозитории без `.megamemory/` вызовы `disable` и `uninstall` ничего не
+  создают). Даже при ручном запуске скрипта хука `sync hook-run` проверяет
+  конфиг и при `false` ничего не делает.
+- **Предусловия и миграция legacy.** Включение `save`, `merge` или `push`
+  требует предварительной инициализации синхронизации в проекте
+  (`megamemory sync init` или `megamemory sync init --hooks ...` одной
+  командой); `commit-msg` работает в любом git-репозитории без `sync init` и без
+  создания БД. Унаследованные блоки `v2.16.0` `# >>> megamemory:sync` видны в
+  `status`, переводятся в проектный маркер `# >>> megamemory:hook:merge:<relDir>`
+  командой `hooks enable merge` и удаляются через `hooks disable merge` или
+  `sync uninstall`.
+- **Управляемые блоки и безопасность.** Sync-хуки используют проектные маркеры
+  (`# >>> megamemory:hook:<group>:<relDir>`), а `commit-msg` — прежний
+  `# >>> megamemory:commit-msg`. Повторное включение/установка не дублирует
+  блоки, чужой код хука сохраняется (блок дописывается в конец с
+  предупреждением), а `disable`/`uninstall` снимает только блок этого проекта.
+  `core.hooksPath` учитывается; управляемые скрипты используют LF и POSIX sh, в
+  том числе в Git for Windows. Добавление блока в чужой хук допустимо только с
+  распознанным shebang POSIX sh и LF; BOM, CRLF в shebang, другой интерпретатор,
+  символическая ссылка, изменённый управляемый блок или (для `save`/`merge`/`push`)
+  отслеживаемый git файл хука вызывают явный отказ вместо небезопасной
+  перезаписи.
+- **Детали проверки `commit-msg`.** При staged-правках кода хук `commit-msg`
+  отклоняет коммит без строки `memory:`. Укажите `memory: <id>` для реальных
+  узлов, созданных или уточнённых по итогам работы, либо
+  `memory: нечего — <причина>`, если нового проверенного знания законно нет.
+  Чистое чтение и успешное переиспользование не требуют выдуманной записи.
   Коммиты только с документацией не требуют строки. Ту же строку скопируйте в
   описание PR по [шаблонам коммита и PR](./docs/commits.md); шаблоны
   устанавливаются вручную, автоматически в другие репозитории ничего не
-  записывается.
-- Это локальная проверка сообщения: без базы, вызовов модели, сети и
-  автозаписи памяти; она не доказывает существование ID или корректность опор
-  и не проверяет PR. `git commit --no-verify` обходит её; ранний выход чужого
-  хука до добавленного блока тоже может её обойти. Это напоминание, не
-  гарантия записанной работы.
+  записывается. Это локальная проверка сообщения (без базы, вызовов модели,
+  сети, автозаписи, проверки ID и проверки PR); `git commit --no-verify` или
+  ранний выход чужого хука обходят её.
 
 ### Какие команды не пишут в базу
 
@@ -1079,8 +1148,10 @@ megamemory hooks uninstall [--repo PATH]
 | `stats --funnel --json` / `stats --health --json` без `--prune` | readonly | Только точные скриптовые снимки (включая объединённый `--funnel --health --json`); обычный `stats`, funnel/health без JSON и любой путь с `--prune` — RW. |
 | `expire` без `--apply` | readonly | Dry-run проверяет id и показывает замену срока; `--apply` — атомарный RW. |
 | `migrate --dry-run` / `repair-ids --dry-run` | источник не меняется | Настоящая операция выполняется на одноразовом согласованном снимке, source main+WAL сравниваются по fingerprint. |
-| `sync status` | readonly | Показывает пути, git-состояние, хуки и расхождения; никогда не пишет в `meta`, `timeline` и `usage`. |
+| `sync status` | readonly | Показывает пути, git-состояние, хуки по группам и расхождения; никогда не пишет в `meta`, `timeline` и `usage`. |
 | `sync pull --dry-run` / `sync push --dry-run` | источник не меняется | Печатает план изменений, не меняя живую базу, `base.db`, `shared.db` и резервные копии. |
+| `hooks status` | без записи в БД | Проверяет `.git/hooks` и `megamemory.config.json`; не открывает SQLite и не создаёт `.megamemory/`. |
+| `sync hook-run push` (хук `pre-push`) | readonly | Сравнивает живую базу и `base.db` в readonly-режиме (`PRAGMA query_only = ON`) и проверяет `git status`; не меняет БД и git. |
 | тестовый доступ под `MEGAMEMORY_FIXTURES_DIR` | только readonly | Тестовый guard отклоняет RW-открытие закреплённых фикстур. |
 
 Область `MEGAMEMORY_ALLOW_AUTO_MIGRATE=1` намеренно узкая: переменная
@@ -1098,8 +1169,11 @@ readonly-путь старой базы даёт `SCHEMA_TOO_OLD_READONLY` с
 dry-run `consolidate` и `digest` создают RW-`KnowledgeDB`; `serve` и MCP пишут
 usage/timeline и могут выполнять startup-hygiene; `merge` (читая входы и
 необязательный `--base` в режиме readonly), `resolve`, `sync pull`,
-`sync push`, `sync init`, `sync uninstall`, все apply-режимы и пишущие tools
-меняют документированные цели. Поэтому перед
+`sync push`, `sync init`, `sync uninstall`, `sync hook-run save` (пишет
+`shared.db`, `base.db` и добавляет `shared.db` в индекс git),
+`sync hook-run merge` (делегирует в `sync pull`), все apply-режимы и пишущие
+tools меняют документированные цели (`hooks enable|disable|install|uninstall`
+пишут файлы хуков и `megamemory.config.json`, не открывая SQLite на запись). Поэтому перед
 использованием `fixtures/demo.db` вне защищённых readonly-путей снимите копию.
 
 ---
