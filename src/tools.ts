@@ -91,6 +91,7 @@ import type { TaskContextView } from "./types.js";
 // passport.ts, digest.ts, export.ts, тесты). import даёт локальные имена.
 import { formatError, makeId, disambiguateId, parseFileRefs, parseStatusScope } from "./id-text.js";
 import { prefixNodeId, projectOfNodeId, isCrossProjectEdge } from "./project-key.js";
+import { toPortableFileRefs } from "./db-path.js";
 export { formatError, makeId, disambiguateId, parseFileRefs, parseStatusScope } from "./id-text.js";
 
 // ---- Epistemic transitions (plan 1 §5.2) ----
@@ -2194,7 +2195,11 @@ export async function createConcept(
         kind: input.kind,
         summary: input.summary,
         why: input.why ?? null,
-        file_refs: input.file_refs ? JSON.stringify(input.file_refs) : null,
+        // План 46 S8: абсолютный путь внутри корня репо пишется
+        // repo-относительным — общий shared.db переносим между машинами.
+        file_refs: input.file_refs
+          ? JSON.stringify(toPortableFileRefs(input.file_refs, db.dbPath))
+          : null,
         parent_id: parentId ?? null,
         created_by_task: input.created_by_task ?? null,
         embedding,
@@ -3024,7 +3029,10 @@ export async function resolveConflict(
     summary: input.resolved.summary,
   };
   if (input.resolved.why !== undefined) changes.why = input.resolved.why;
-  if (input.resolved.file_refs !== undefined) changes.file_refs = input.resolved.file_refs;
+  if (input.resolved.file_refs !== undefined) {
+    // План 46 S8: те же портабельные ссылки, что и при создании (см. createConcept).
+    changes.file_refs = toPortableFileRefs(input.resolved.file_refs, db.dbPath);
+  }
 
   db.runInTransaction(() => {
     // Rename the base back to the original clean ID first — переименование

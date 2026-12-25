@@ -5,6 +5,7 @@ import { KnowledgeDB, SCHEMA_VERSION } from "./db.js";
 import { errorBold, success, info } from "./cli-utils.js";
 import { resolveDbPathOrExit } from "./db-path.js";
 import { normalizeProjectKey, projectOfNodeId, resolveProjectKey, writeProjectKeyConfig } from "./project-key.js";
+import { toPortableFileRefs } from "./db-path.js";
 import { MergeEngine } from "./merge.js";
 import { applyIntoLive, type ApplyResult } from "./sync-apply.js";
 import { valueFlag } from "./cli-flags.js";
@@ -64,12 +65,21 @@ function scanForPrefix(db: KnowledgeDB): PrefixScan {
  * S7/S9.1 общий примитив: префиксовать базу IN PLACE — беспрефиксные узлы
  * переименовываются в `<key>:...` (renameNodeId переписывает
  * parent_id/рёбра/слоты/подтверждения), слоты без проекта перевешиваются
- * на `<key>`, создаётся корневой узел `<key>`. Уже префиксованные узлы (свои
- * и чужие) не трогаются — повторный запуск идемпотентен, чужие namespace не
- * перезаписываются. Вызывающий сам копирует источник в целевой файл: rename
- * после close() на Windows ненадёжен (libsql держит хендл до GC).
+ * на `<key>`, создаётся корневой узел `<key>`, абсолютные file_refs внутри
+ * корня репо источника переводятся на repo-относительные (план 46 S8).
+ * Уже префиксованные узлы (свои и чужие) не трогаются — повторный запуск
+ * идемпотентен, чужие namespace не перезаписываются. Вызывающий сам делает
+ * VACUUM INTO-снапшот: rename после close() на Windows ненадёжен (libsql
+ * держит хендл до GC).
+ *
+ * @param portableBaseDir каталог-точка поиска корня репо для file_refs
+ *   (каталог ИСТОЧНИКА, не временной копии).
  */
-export function prefixDatabaseInPlace(dbPath: string, key: string): PrefixScan {
+export function prefixDatabaseInPlace(
+  dbPath: string,
+  key: string,
+  portableBaseDir: string
+): PrefixScan {
   const db = new KnowledgeDB(dbPath);
   try {
     const scan = scanForPrefix(db);
@@ -88,6 +98,21 @@ export function prefixDatabaseInPlace(dbPath: string, key: string): PrefixScan {
         const newId = `${key}:${node.id}`;
         if (!db.renameNodeId(node.id, newId)) {
           throw new Error(`rename failed for "${node.id}"`);
+        }
+        // Абсолютные file_refs внутри корня репо источника → repo-относительные
+        // (план 46 S8.1). Относительные и git:-опоры уже портабельны.
+        if (node.file_refs) {
+          try {
+            const parsed: unknown = JSON.parse(node.file_refs);
+            if (Array.isArray(parsed) && parsed.every((r) => typeof r === "string")) {
+              const refs = toPortableFileRefs(parsed as string[], portableBaseDir);
+              if (refs !== (parsed as string[])) {
+                db.execSqlRun("UPDATE nodes SET file_refs = ? WHERE id = ?", JSON.stringify(refs), newId);
+              }
+            }
+          } catch {
+            // битый JSON file_refs не блокирует импорт — его чинит update_concept
+          }
         }
       }
       if (scan.slotsRekeyed > 0) {
@@ -238,7 +263,7 @@ async function projectImport(args: string[]): Promise<void> {
       // VACUUM INTO прямо в целевой путь + префиксация in place. Никаких
       // rename: файл общей базы ни разу не подменяется.
       sourceDb.execSql(`VACUUM INTO '${intoPath.replaceAll("'", "''")}'`);
-      prefixed = prefixDatabaseInPlace(intoPath, key);
+      prefixed = prefixDatabaseInPlace(intoPath, key, source);
       mergeLine = `created ${intoPath} (${prefixed.nodesTotal} nodes)`;
     } else {
       // Prefixed-снапшот во временном файле -> MergeEngine -> applyIntoLive:
@@ -246,7 +271,7 @@ async function projectImport(args: string[]): Promise<void> {
       // (та же дисциплина sync pull, план 44) — общий файл не подменяется,
       // поэтому Windows-хендлы libsql не могут уронить команду.
       sourceDb.execSql(`VACUUM INTO '${tmpPrefixed.replaceAll("'", "''")}'`);
-      prefixed = prefixDatabaseInPlace(tmpPrefixed, key);
+      prefixed = prefixDatabaseInPlace(tmpPrefixed, key, source);
       const engine = new MergeEngine();
       const result = engine.merge(intoPath, tmpPrefixed, tmpMerged, {
         leftLabel: "shared",

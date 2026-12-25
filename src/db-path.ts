@@ -167,3 +167,70 @@ export function resolveRepoPath(argv: string[], dbPath: string): string {
   const flag = parseRepoFlag(argv);
   return path.resolve(flag ?? path.dirname(dbPath));
 }
+
+// ---- План 46 S8: портабельные пути наблюдений ----
+
+/**
+ * Ближайший корень репо от startDir: каталог, содержащий `.git` (каталог
+ * или файл — worktree/сабмодули кладут файл), поиском вверх. null — не найден.
+ */
+export function resolveRepoRoot(startDir: string): string | null {
+  let dir = path.resolve(startDir);
+  try {
+    if (fs.existsSync(dir) && fs.statSync(dir).isFile()) dir = path.dirname(dir);
+  } catch {
+    // недоступный путь — ищем от его каталога
+    dir = path.dirname(dir);
+  }
+  for (;;) {
+    if (fs.existsSync(path.join(dir, ".git"))) return dir;
+    const parent = path.dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+}
+
+/**
+ * Портабельный идентификатор каталога внутри корня репо: "" для корня,
+ * иначе POSIX-относительный путь (packages/api). null — корень репо не
+ * найден или каталог вне корня (абсолютный pin остаётся как есть).
+ */
+export function toPortableRepoPath(baseDir: string): string | null {
+  const root = resolveRepoRoot(baseDir);
+  if (!root) return null;
+  const rel = path.relative(root, path.resolve(baseDir));
+  if (rel.startsWith("..") || path.isAbsolute(rel)) return null;
+  return rel.split(path.sep).join("/");
+}
+
+const LOCATOR_SUFFIX = /(:\d+(-\d+)?|#L\d+(-L\d+)?)$/;
+
+/**
+ * План 46 S8: абсолютный путь внутри корня репо приводится к
+ * repo-относительному (POSIX-разделители), локатор (:12, :12-30, #L12)
+ * сохраняется. git:-опоры уже портабельны; не-абсолютные пути и ссылки вне
+ * найденного корня остаются как есть.
+ */
+export function toPortableFileRef(ref: string, baseDir: string): string {
+  if (ref.startsWith("git:")) return ref;
+  const m = LOCATOR_SUFFIX.exec(ref);
+  const suffix = m ? m[0] : "";
+  const pathPart = suffix ? ref.slice(0, ref.length - suffix.length) : ref;
+  if (!path.isAbsolute(pathPart)) return ref;
+  const root = resolveRepoRoot(baseDir);
+  if (!root) return ref;
+  const rel = path.relative(root, pathPart);
+  if (rel === "" || rel.startsWith("..") || path.isAbsolute(rel)) return ref;
+  return rel.split(path.sep).join("/") + suffix;
+}
+
+/** Массовое приведение списка file_refs (возвращает тот же массив, если менять нечего). */
+export function toPortableFileRefs(refs: string[], baseDir: string): string[] {
+  let changed = false;
+  const next = refs.map((ref) => {
+    const converted = toPortableFileRef(ref, baseDir);
+    if (converted !== ref) changed = true;
+    return converted;
+  });
+  return changed ? next : refs;
+}

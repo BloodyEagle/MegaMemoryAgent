@@ -10,6 +10,8 @@ import { computeHealth, formatHealthSummary } from "./health.js";
 import { digestPendingParents } from "./digest.js";
 import { sessionize, timelineTsString } from "./sessions.js";
 import { resolveProjectKey } from "./project-key.js";
+import { toPortableRepoPath } from "./db-path.js";
+import path from "node:path";
 
 function noRecordsWarning(db: KnowledgeDB): string | undefined {
   if (!db.execSqlFirst("SELECT 1 FROM nodes WHERE removed_at IS NULL LIMIT 1")) return undefined;
@@ -282,6 +284,42 @@ export function runDoctor(db: KnowledgeDB): {
       ? `${ftsHealth.detail} — run 'megamemory migrate --apply' (rebuilds the index)`
       : `${ftsHealth.rows}/${ftsHealth.nodes} rows indexed`
   );
+
+  // План 46 S8.3: разовая конвертация абсолютных repo_path наблюдений в
+  // repo-относительные (портабельные между машинами). Информационная
+  // проверка: остаток абсолютных — закрепления вне найденного корня репо.
+  try {
+    const pins = db.execSqlAll(
+      "SELECT node_id, kind, ref, repo_path FROM node_artifacts WHERE repo_path IS NOT NULL"
+    ) as Array<{ node_id: string; kind: string; ref: string; repo_path: string }>;
+    let converted = 0;
+    let absolute = 0;
+    for (const pin of pins) {
+      if (pin.repo_path !== "" && !path.isAbsolute(pin.repo_path)) continue; // уже портабельный
+      const portable = toPortableRepoPath(pin.repo_path);
+      if (portable === null || portable === pin.repo_path) {
+        absolute += 1;
+        continue;
+      }
+      db.execSqlRun(
+        "UPDATE node_artifacts SET repo_path = ? WHERE node_id = ? AND kind = ? AND ref = ?",
+        portable,
+        pin.node_id,
+        pin.kind,
+        pin.ref
+      );
+      converted += 1;
+    }
+    add(
+      "artifact paths",
+      true,
+      converted === 0 && absolute === 0
+        ? "no pinned artifact roots"
+        : `${converted} pinned roots converted to repo-relative, ${absolute} remain absolute (outside a repo root)`
+    );
+  } catch (err) {
+    add("artifact paths", false, err instanceof Error ? err.message : String(err));
+  }
 
   // legacy ids
   const broken = (db.execSqlFirst(

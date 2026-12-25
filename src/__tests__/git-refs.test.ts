@@ -120,8 +120,8 @@ describe("F2: git:-опоры", () => {
     const row = db.getNodeArtifacts("s")[0];
     expect(row.kind).toBe("git_ref");
     expect(row.digest).toBe(sha);
-    // репозиторий закреплён при первом разрешении (дефолт — каталог базы)
-    expect(row.repo_path?.toLowerCase()).toBe(repo.toLowerCase());
+    // План 46 S8: закрепление портабельное — "" (корень репо), не абсолют.
+    expect(row.repo_path).toBe("");
 
     const second = await check(["s"]);
     expect(second.changed).toEqual([]);
@@ -196,7 +196,8 @@ describe("F2: git:-опоры", () => {
 
     // первое разрешение — явный --repo
     await check(["s"], { repo });
-    expect(db.getNodeArtifacts("s")[0].repo_path?.toLowerCase()).toBe(repo.toLowerCase());
+    // План 46 S8: закрепление портабельное ("" — корень репо).
+    expect(db.getNodeArtifacts("s")[0].repo_path).toBe("");
 
     // повтор: репозиторий не передан — идёт в закреплённый, ref резолвится
     const outside = path.join(tmpDir, "nowhere");
