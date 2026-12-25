@@ -6,6 +6,7 @@ import { fileURLToPath } from "url";
 import pc from "picocolors";
 import { errorBold, validatePort } from "./cli-utils.js";
 import { resolveDbPathOrExit, resolveRepoPath } from "./db-path.js";
+import { resolveProjectKey } from "./project-key.js";
 import { buildHelp } from "./help.js";
 import { createTimelineLogger } from "./timeline.js";
 import { createTelemetryLogger, telemetryPathFromEnv, wrapToolHandler } from "./telemetry.js";
@@ -347,6 +348,12 @@ async function startMcpServer() {
   // (--repo PATH; по умолчанию — каталог базы). MCP передаёт его как явный
   // repo в каждый check_artifacts: смена startup-пути перезакрепляет git-ref.
   const REPO_PATH = resolveRepoPath(process.argv.slice(2), DB_PATH);
+  // План 46 S2: ключ проекта вычисляется один раз при старте (env
+  // MEGAMEMORY_PROJECT → config project.key → "") и живёт на соединении:
+  // новые узлы получают префикс `<key>:...`, слоты — скоп проекта. Поиск и
+  // чтение не фильтруются. Невалидный ключ — отказ старта с понятным текстом,
+  // не молчаливый режим «без проекта».
+  const PROJECT_KEY = resolveProjectKey(DB_PATH);
 
   let db: import("./db.js").KnowledgeDB;
 
@@ -355,7 +362,7 @@ async function startMcpServer() {
   // verified before serving. MEGAMEMORY_AUTO_MIGRATE=0 opts out — then
   // only the additive schema steps run and id repair stays manual.
   try {
-    const opened = openStartupDatabase(DB_PATH);
+    const opened = openStartupDatabase(DB_PATH, { projectKey: PROJECT_KEY });
     db = opened.db;
     if (process.env.MEGAMEMORY_AUTO_MIGRATE === "0") {
       const { ensureSchema, emptyReport } = await import("./migrate-schema.js");

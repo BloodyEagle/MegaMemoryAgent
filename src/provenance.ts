@@ -28,6 +28,7 @@ import {
   statusDigestOf,
 } from "./support-baselines.js";
 import { isStubSummary } from "./stub.js";
+import { projectOfNodeId } from "./project-key.js";
 import { validationState } from "./validation.js";
 import { activeArtifactRows, artifactsDigestOf } from "./artifacts.js";
 
@@ -168,11 +169,16 @@ export function resolveFileRef(db: KnowledgeDB, ref: string): NodeRow | undefine
   // R2-2: пустой ref (пустая строка, "/", ".") не матчится ни с чем —
   // ранний выход вместо полного скана таблицы с getNode на каждую строку.
   if (base.length === 0) return undefined;
+  // План 46 S2: якорь-опора не переиспользуется из чужого namespace — иначе
+  // два проекта с одинаковым относительным путём (src/db.ts:120) пишут свой
+  // rationale в чужой узел. Скоп: свой префикс (или оба без префикса).
+  const expectedProject = db.projectKey === "" ? undefined : db.projectKey;
   const rows = db.execSqlAll(
     "SELECT id FROM nodes WHERE removed_at IS NULL AND file_refs LIKE ? ORDER BY LENGTH(id), id",
     `%${base}%`
   ) as Array<{ id: string }>;
   for (const { id } of rows) {
+    if (projectOfNodeId(id) !== expectedProject) continue;
     const node = db.getNode(id);
     if (!node || !node.file_refs) continue;
     const refs = parseJsonArrayOfStrings(node.file_refs);

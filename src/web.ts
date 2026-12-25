@@ -246,6 +246,9 @@ export async function runServe(port: number, host = "127.0.0.1", commandArgs: st
   // process.argv.slice(3) — иначе `megamemory --db <path> serve` открывал базу
   // по умолчанию, игнорируя --db.
   const dbPath = resolveDbPathOrExit(commandArgs, { allowCreate: true });
+  // План 46 S2: serve разделяет модель MCP — один процесс, один ключ проекта.
+  const { resolveProjectKey } = await import("./project-key.js");
+  const projectKey = resolveProjectKey(dbPath);
 
   let db: KnowledgeDB;
 
@@ -253,7 +256,7 @@ export async function runServe(port: number, host = "127.0.0.1", commandArgs: st
   try {
     const { openStartupDatabase, autoMigrateIfNeeded, describeAutoMigration, describeSchemaRepair } =
       await import("./auto-migrate.js");
-    const opened = openStartupDatabase(dbPath);
+    const opened = openStartupDatabase(dbPath, { projectKey });
     db = opened.db;
     const result = await autoMigrateIfNeeded(db, dbPath, { backupPath: opened.backupPath });
     const line = describeAutoMigration(result);

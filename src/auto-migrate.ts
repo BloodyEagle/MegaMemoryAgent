@@ -178,8 +178,8 @@ export interface AutoMigrationResult {
  * Inspect the deferred connection first and reuse this snapshot for the
  * later conversion; fresh/healthy databases must not get spurious backups.
  */
-export function openStartupDatabase(dbPath: string): { db: KnowledgeDB; backupPath?: string | null } {
-  const db = new KnowledgeDB(dbPath, { autoMigrate: false });
+export function openStartupDatabase(dbPath: string, opts: { projectKey?: string } = {}): { db: KnowledgeDB; backupPath?: string | null } {
+  const db = new KnowledgeDB(dbPath, { autoMigrate: false, projectKey: opts.projectKey });
   try {
     db.assertIntegrity();
     // F2 (2.6.2): единственная проверка «сырой upstream v0» — тот же метод,
