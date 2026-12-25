@@ -11,6 +11,7 @@ Commands:
   serve           Start the loopback-only web explorer [--port PORT] [--host HOST]; --db PATH
   stats           Show graph statistics [--prune] [--funnel] [--health] [--window 7d|30d|all] [--json]; --db PATH
   merge           Merge databases <FILE1> <FILE2> [--into FILE] [--base FILE] [--left-label NAME] [--right-label NAME]
+  project         Multi-project shared database init [KEY] | import <SOURCE.db> --key KEY --into SHARED.db [--dry-run] | push --project KEY --from PROJECT.db --into SHARED.db [--dry-run] | pull --project KEY --from SHARED.db --into PROJECT.db [--dry-run]; --db PATH
   conflicts       List unresolved merge conflicts [--json]; --db PATH
   resolve         Resolve a merge conflict <GROUP_ID> --keep left|right|both; --db PATH
   repair-ids      Fix legacy empty/trailing-slash node ids [--dry-run|--apply]; default: dry-run; --db PATH
@@ -47,7 +48,10 @@ Command options:
   --health        stats: append honest health metrics (state now / activity window / completeness; never affects exit code)
   --window SPAN  stats --health/--funnel: same window for all requested sections (7d | 30d | all; default: 7d)
   --json          stats --funnel/--health: JSON-only without --prune; conflicts: machine-readable output
-  --into FILE     merge output (default: overwrite FILE1 via a temporary file)
+  --into FILE     merge output (default: overwrite FILE1 via a temporary file); project import/push/pull: transfer target
+  --key KEY       project import: namespace key (slug [a-z0-9-], 1-32); unprefixed nodes become KEY:...
+  --project KEY   project push/pull: namespace key (push: falls back to MEGAMEMORY_PROJECT/project.key of --from)
+  --from FILE     project push: project database; project pull: shared database
   --base FILE     merge ancestor database for 3-way resolution (read-only)
   --left-label NAME  merge source label (default: left)
   --right-label NAME merge source label (default: right)
@@ -94,6 +98,9 @@ Examples:
   $ megamemory serve --port 8080 --host ::1
   $ megamemory stats --funnel --json --db ./knowledge.db
   $ megamemory merge main.db feature.db --into merged.db
+  $ megamemory project init kaeru && MEGAMEMORY_PROJECT=kaeru megamemory   # one shared db, per-project namespace
+  $ megamemory project import old-project.db --key kaeru --into shared.db
+  $ megamemory project push --project kaeru --from project.db --into shared.db   # and pull back with pull --project kaeru --from shared.db --into project.db
   $ megamemory resolve <group-id> --keep left
   $ megamemory consolidate --threshold 0.95 --limit 100 --apply
   $ megamemory eval --file fixtures/eval.jsonl --k 10 --min 0.8
