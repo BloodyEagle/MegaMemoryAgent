@@ -8,6 +8,7 @@ import { normalizeProjectKey, projectOfNodeId, resolveProjectKey, writeProjectKe
 import { toPortableFileRefs } from "./db-path.js";
 import { MergeEngine } from "./merge.js";
 import { applyIntoLive, type ApplyResult } from "./sync-apply.js";
+import { previewPull, projectPullFromShared, type PullResult } from "./project-transfer.js";
 import { valueFlag } from "./cli-flags.js";
 
 /**
@@ -182,94 +183,45 @@ async function projectInit(args: string[]): Promise<void> {
   }
 }
 
-// ---- project import ----
+// ---- общий перенос проект → общая база (S7 import / S9.1 push) ----
 
-async function projectImport(args: string[]): Promise<void> {
-  const { positional } = parsePositional(args);
-  if (positional.length < 2) {
-    errorBold("Usage: megamemory project import <SOURCE.db> --key KEY --into SHARED.db [--dry-run]");
-    process.exit(1);
-  }
-  const source = path.resolve(positional[1]);
-  if (!fs.existsSync(source)) {
-    errorBold(`Source database not found: ${source}`);
-    process.exit(1);
-  }
-  const keyRaw = valueFlag(args, "--key");
-  if (!keyRaw) {
-    errorBold("Флаг --key обязателен: каким ключом проекта префиксовать узлы источника.");
-    process.exit(1);
-  }
-  const key = normalizeProjectKey(keyRaw, "--key");
-  if (!key) {
-    // normalizeProjectKey возвращает undefined только для пустого значения,
-    // а keyRaw выше проверен на непустоту — страхуйся явно.
-    errorBold("Флаг --key пуст — укажи ключ проекта (slug [a-z0-9-], 1-32).");
-    process.exit(1);
-  }
-  const into = valueFlag(args, "--into");
-  if (!into) {
-    errorBold("Флаг --into обязателен: путь к общей базе (файл создаётся при первом импорте).");
-    process.exit(1);
-  }
-  const intoPath = path.resolve(into);
-  const dryRun = args.includes("--dry-run");
+interface TransferSummary {
+  nodesAfter: number;
+  prefixed: PrefixScan;
+  mergeLine: string;
+}
 
-  // Снапшот источника — VACUUM INTO на соединении без авто-миграций:
-  // источник не пишется (ни журнальных прагм, ни миграций), но снапшот
-  // несёт и WAL-страницы. copyFileSync унёс бы только main-файл и терял
-  // данные, ещё не чекпоинченные из -wal (план 44 sync-дисциплина).
-  // exec, не prepare().run(): удерживаемый Statement держит файл-хендл
-  // до GC (см. migrate.ts snapshotDb).
+/**
+ * S7/S9.1: VACUUM INTO-снапшот источника -> префиксация in place ->
+ * MergeEngine -> applyIntoLive. Источник не пишется; файл общей базы не
+ * подменяется (sync-дисциплина, план 44), поэтому Windows-хендлы libsql не
+ * могут уронить команду. Бросает Error — CLI-обёртка печатает и выходит.
+ */
+async function transferIntoShared(source: string, key: string, intoPath: string): Promise<TransferSummary> {
   const sourceDb = new KnowledgeDB(source, { autoMigrate: false });
-  let scan: PrefixScan;
-  try {
-    const version = sourceDb.getUserVersion();
-    if (version !== SCHEMA_VERSION) {
-      errorBold(
-        `Источник "${source}" имеет схему v${version}, ожидается v${SCHEMA_VERSION}. ` +
-          `Сначала выполни \`megamemory migrate --apply --db "${source}"\` на копии.`
-      );
-      process.exit(1);
-    }
-    scan = scanForPrefix(sourceDb);
-  } catch (err) {
-    sourceDb.close();
-    throw err;
-  }
-
-  if (dryRun) {
-    sourceDb.close();
-    console.log(
-      `Dry-run: ${scan.nodesToPrefix} из ${scan.nodesTotal} узлов получат префикс "${key}:"; ` +
-        `рёбер: ${scan.edges}; слотов без проекта: ${scan.slotsRekeyed}; пересечений ID: 0 (префиксы разных проектов не совпадают).`
-    );
-    console.log(`Ничего не записано: источник, ${intoPath} и временные файлы не тронуты.`);
-    return;
-  }
-
   const intoDir = path.dirname(intoPath);
   if (!fs.existsSync(intoDir)) fs.mkdirSync(intoDir, { recursive: true });
   const stamp = `${process.pid}-${Date.now()}`;
-  const tmpPrefixed = path.join(intoDir, `${path.basename(intoPath)}.import-prefixed-${stamp}`);
   const existedBefore = fs.existsSync(intoPath);
-  const tmpMerged = path.join(intoDir, `${path.basename(intoPath)}.import-merged-${stamp}`);
-
+  const tmpPrefixed = path.join(intoDir, `${path.basename(intoPath)}.transfer-prefixed-${stamp}`);
+  const tmpMerged = path.join(intoDir, `${path.basename(intoPath)}.transfer-merged-${stamp}`);
   try {
-    let prefixed: PrefixScan;
+    const version = sourceDb.getUserVersion();
+    if (version !== SCHEMA_VERSION) {
+      throw new Error(
+        `Источник "${source}" имеет схему v${version}, ожидается v${SCHEMA_VERSION}. ` +
+          `Сначала выполни \`megamemory migrate --apply --db "${source}"\` на копии.`
+      );
+    }
     let mergeLine: string;
+    let prefixed: PrefixScan;
     if (!existedBefore) {
-      // Первый импорт: снапшот источника и есть общая база (план 46 S7.4) —
-      // VACUUM INTO прямо в целевой путь + префиксация in place. Никаких
-      // rename: файл общей базы ни разу не подменяется.
+      // Первый перенос: снапшот источника и есть общая база (план 46 S7.4) —
+      // VACUUM INTO прямо в целевой путь + префиксация in place, без rename.
       sourceDb.execSql(`VACUUM INTO '${intoPath.replaceAll("'", "''")}'`);
       prefixed = prefixDatabaseInPlace(intoPath, key, source);
       mergeLine = `created ${intoPath} (${prefixed.nodesTotal} nodes)`;
     } else {
-      // Prefixed-снапшот во временном файле -> MergeEngine -> applyIntoLive:
-      // строки вливаются в живую общую базу через открытое соединение
-      // (та же дисциплина sync pull, план 44) — общий файл не подменяется,
-      // поэтому Windows-хендлы libsql не могут уронить команду.
       sourceDb.execSql(`VACUUM INTO '${tmpPrefixed.replaceAll("'", "''")}'`);
       prefixed = prefixDatabaseInPlace(tmpPrefixed, key, source);
       const engine = new MergeEngine();
@@ -280,13 +232,13 @@ async function projectImport(args: string[]): Promise<void> {
       const conflicts = result.conceptConflicts + result.edgeConflicts;
       const live = new KnowledgeDB(intoPath);
       const mergedRo = new KnowledgeDB(tmpMerged, { readonly: true });
-      const applied: ApplyResult = { inserted: 0, updated: 0, deleted: 0, vectors: { published: 0, cleared: 0, deferred: 0 } };
+      const applied = { inserted: 0, updated: 0, deleted: 0 };
       try {
         live.runInTransaction(() => {
-          const result = applyIntoLive(live, mergedRo);
-          applied.inserted = result.inserted;
-          applied.updated = result.updated;
-          applied.deleted = result.deleted;
+          const r = applyIntoLive(live, mergedRo);
+          applied.inserted = r.inserted;
+          applied.updated = r.updated;
+          applied.deleted = r.deleted;
         });
       } finally {
         mergedRo.close();
@@ -299,9 +251,8 @@ async function projectImport(args: string[]): Promise<void> {
       bestEffortUnlink(tmpPrefixed);
       bestEffortUnlink(tmpMerged);
     }
-
-    // Приёмка I9: applyIntoLive сам проверяет foreign_key_check и падает на
-    // нарушениях; здесь считаем итог узлов уже в общей базе.
+    // Приёмка I9/I11: applyIntoLive сам проверяет foreign_key_check и падает
+    // на нарушениях; здесь считаем итог узлов уже в общей базе.
     const checkDb = new KnowledgeDB(intoPath, { readonly: true });
     let nodesAfter = 0;
     try {
@@ -309,22 +260,178 @@ async function projectImport(args: string[]): Promise<void> {
     } finally {
       checkDb.close();
     }
-
-    success(`Imported "${source}" as project "${key}" into ${intoPath}: ${nodesAfter} nodes total.`);
-    console.log(
-      `  prefixed: ${prefixed.nodesToPrefix} узлов → "${key}:", рёбер: ${prefixed.edges}, слотов перевешено: ${prefixed.slotsRekeyed}`
-    );
-    console.log(`  ${mergeLine}`);
-    console.log("  foreign_key_check: чисто (проверен applyIntoLive)");
-    info(`Ссылайся на новые ID "${key}:..."; старые ID между проектами неоднозначны и алиасами не переносятся.`);
-    info(`Чтобы новые узлы источника тоже префиксовались, задай MEGAMEMORY_PROJECT=${key} или выполни project init ${key} у источника.`);
+    return { nodesAfter, prefixed, mergeLine };
   } catch (err) {
     bestEffortUnlink(tmpPrefixed);
     bestEffortUnlink(tmpMerged);
-    errorBold(err instanceof Error ? err.message : String(err));
-    process.exit(1);
+    throw err;
   } finally {
     sourceDb.close();
+  }
+}
+
+/** Dry-run перенос: счётчики без единой записи. */
+function printDryRunReport(source: string, key: string, intoPath: string): void {
+  const sourceDb = new KnowledgeDB(source, { readonly: true });
+  try {
+    const scan = scanForPrefix(sourceDb);
+    console.log(
+      `Dry-run: ${scan.nodesToPrefix} из ${scan.nodesTotal} узлов получат префикс "${key}:"; ` +
+        `рёбер: ${scan.edges}; слотов без проекта: ${scan.slotsRekeyed}; пересечений ID: 0 (префиксы разных проектов не совпадают).`
+    );
+    console.log(`Ничего не записано: источник, ${intoPath} и временные файлы не тронуты.`);
+  } finally {
+    sourceDb.close();
+  }
+}
+
+function printTransferResult(verb: string, source: string, key: string, intoPath: string, summary: TransferSummary): void {
+  success(`${verb} "${source}" as project "${key}" into ${intoPath}: ${summary.nodesAfter} nodes total.`);
+  console.log(
+    `  prefixed: ${summary.prefixed.nodesToPrefix} узлов → "${key}:", рёбер: ${summary.prefixed.edges}, слотов перевешено: ${summary.prefixed.slotsRekeyed}`
+  );
+  console.log(`  ${summary.mergeLine}`);
+  console.log("  foreign_key_check: чисто (проверен applyIntoLive)");
+  info(`Ссылайся на новые ID "${key}:..."; старые ID между проектами неоднозначны и алиасами не переносятся.`);
+  info(`Чтобы новые узлы источника тоже префиксовались, задай MEGAMEMORY_PROJECT=${key} или выполни project init ${key} у источника.`);
+}
+
+/** Ключ переноса: явный флаг → env/config источника. */
+function requireTransferKey(keyRaw: string | undefined, source: string, origin: string): string {
+  const resolved = keyRaw ?? resolveProjectKey(source);
+  const key = resolved ? normalizeProjectKey(resolved, origin) : undefined;
+  if (!key) {
+    errorBold(`Укажи ключ проекта: ${origin} <slug> (или задай MEGAMEMORY_PROJECT / project.key в конфиге рядом с базой источника).`);
+    process.exit(1);
+  }
+  return key;
+}
+
+function requireExistingFile(file: string | undefined, what: string): string {
+  if (!file) {
+    errorBold(`Укажи ${what}: путь к файлу базы.`);
+    process.exit(1);
+  }
+  const p = path.resolve(file);
+  if (!fs.existsSync(p)) {
+    errorBold(`База не найдена: ${p}`);
+    process.exit(1);
+  }
+  return p;
+}
+
+function requireValue(value: string | undefined, flag: string): string {
+  if (!value) {
+    errorBold(`Флаг ${flag} обязателен: путь к файлу базы.`);
+    process.exit(1);
+  }
+  return value;
+}
+
+// ---- project import ----
+
+async function projectImport(args: string[]): Promise<void> {
+  const { positional } = parsePositional(args);
+  if (positional.length < 2) {
+    errorBold("Usage: megamemory project import <SOURCE.db> --key KEY --into SHARED.db [--dry-run]");
+    process.exit(1);
+  }
+  const source = requireExistingFile(positional[1], "SOURCE.db (позиционный аргумент)");
+  const key = requireTransferKey(valueFlag(args, "--key"), source, "--key");
+  const intoPath = path.resolve(requireValue(valueFlag(args, "--into"), "--into"));
+  if (args.includes("--dry-run")) {
+    printDryRunReport(source, key, intoPath);
+    return;
+  }
+  try {
+    const summary = await transferIntoShared(source, key, intoPath);
+    printTransferResult("Imported", source, key, intoPath, summary);
+  } catch (err) {
+    errorBold(err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  }
+}
+
+// ---- project push (S9.1): проектная база → общая ----
+
+async function projectPush(args: string[]): Promise<void> {
+  const from = requireExistingFile(valueFlag(args, "--from"), "--from");
+  const key = requireTransferKey(valueFlag(args, "--project"), from, "--project");
+  const intoPath = path.resolve(requireValue(valueFlag(args, "--into"), "--into"));
+  if (args.includes("--dry-run")) {
+    printDryRunReport(from, key, intoPath);
+    return;
+  }
+  try {
+    const summary = await transferIntoShared(from, key, intoPath);
+    printTransferResult("Pushed", from, key, intoPath, summary);
+  } catch (err) {
+    errorBold(err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  }
+}
+
+// ---- project pull (S9.2): общая база → проектная ----
+
+async function projectPull(args: string[]): Promise<void> {
+  const from = requireExistingFile(valueFlag(args, "--from"), "--from");
+  const keyRaw = valueFlag(args, "--project");
+  if (!keyRaw) {
+    errorBold("Флаг --project обязателен: чей namespace выгружать из общей базы.");
+    process.exit(1);
+  }
+  const key = normalizeProjectKey(keyRaw, "--project");
+  if (!key) {
+    errorBold("Флаг --project пуст — укажи ключ проекта (slug [a-z0-9-], 1-32).");
+    process.exit(1);
+  }
+  const into = requireExistingFile(valueFlag(args, "--into"), "--into");
+  const dryRun = args.includes("--dry-run");
+  try {
+    const shared = new KnowledgeDB(from, { readonly: true });
+    let result: PullResult;
+    try {
+      const version = shared.getUserVersion();
+      if (version !== SCHEMA_VERSION) {
+        throw new Error(
+          `Общая база "${from}" имеет схему v${version}, ожидается v${SCHEMA_VERSION}.`
+        );
+      }
+      if (dryRun) {
+        const preview = previewPull(shared, key);
+        console.log(
+          `Dry-run: узлов проекта "${key}:": ${preview.nodes}, внутрипроектных рёбер: ${preview.edges}, ` +
+            `пограничных межпроектных рёбер: ${preview.border}, слотов: ${preview.slots}.`
+        );
+        console.log(`Ничего не записано: ${into} не тронут.`);
+        return;
+      }
+      const project = new KnowledgeDB(into);
+      try {
+        result = projectPullFromShared(project, shared, key);
+      } finally {
+        project.close();
+      }
+    } finally {
+      shared.close();
+    }
+    success(`Pulled project "${key}" from ${from} into ${into}.`);
+    console.log(
+      `  узлов: ${result.nodes} (памяток о мостах: ${result.memos}), внутрипроектных рёбер: ${result.edges}, слотов: ${result.slots}`
+    );
+    console.log(
+      `  пограничных межпроектных рёбер: ${result.borderEdges}, опор: ${result.supportBaselines}+${result.supportRevisions}, трейлов: ${result.trails}, наблюдений: ${result.artifacts}`
+    );
+    if (result.differingNodes > 0) {
+      console.log(
+        pc.yellow(
+          `  ⚠ ${result.differingNodes} узлов уже существуют локально с другим содержимым — локальные версии сохранены; при расхождении прогони megamemory merge.`
+        )
+      );
+    }
+  } catch (err) {
+    errorBold(err instanceof Error ? err.message : String(err));
+    process.exit(1);
   }
 }
 
@@ -340,8 +447,18 @@ export async function runProject(args: string[]): Promise<void> {
     case "import":
       await projectImport(args);
       return;
+    case "push":
+      await projectPush(args);
+      return;
+    case "pull":
+      await projectPull(args);
+      return;
     default:
-      errorBold("Usage: megamemory project init [KEY] | import <SOURCE.db> --key KEY --into SHARED.db [--dry-run]");
+      errorBold(
+        "Usage: megamemory project init [KEY] | import <SOURCE.db> --key KEY --into SHARED.db [--dry-run] | " +
+          "push --project KEY --from PROJECT.db --into SHARED.db [--dry-run] | " +
+          "pull --project KEY --from SHARED.db --into PROJECT.db [--dry-run]"
+      );
       process.exit(1);
   }
 }

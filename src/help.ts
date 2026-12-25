@@ -17,7 +17,7 @@ ${pc.bold("Commands:")}
   ${pc.cyan("serve")}           Start the loopback-only web explorer ${pc.dim("[--port PORT] [--host HOST]; --db PATH")}
   ${pc.cyan("stats")}           Show graph statistics ${pc.dim("[--prune] [--funnel] [--health] [--window 7d|30d|all] [--json]; --db PATH")}
   ${pc.cyan("merge")}           Merge databases ${pc.dim("<FILE1> <FILE2> [--into FILE] [--base FILE] [--left-label NAME] [--right-label NAME]")}
-  ${pc.cyan("project")}         Multi-project shared database ${pc.dim("init [KEY] | import <SOURCE.db> --key KEY --into SHARED.db [--dry-run]; --db PATH")}
+  ${pc.cyan("project")}         Multi-project shared database ${pc.dim("init [KEY] | import <SOURCE.db> --key KEY --into SHARED.db [--dry-run] | push --project KEY --from PROJECT.db --into SHARED.db [--dry-run] | pull --project KEY --from SHARED.db --into PROJECT.db [--dry-run]; --db PATH")}
   ${pc.cyan("conflicts")}       List unresolved merge conflicts ${pc.dim("[--json]; --db PATH")}
   ${pc.cyan("resolve")}         Resolve a merge conflict ${pc.dim("<GROUP_ID> --keep left|right|both; --db PATH")}
   ${pc.cyan("repair-ids")}      Fix legacy empty/trailing-slash node ids ${pc.dim("[--dry-run|--apply]; default: dry-run; --db PATH")}
@@ -54,8 +54,10 @@ ${pc.bold("Command options:")}
   ${pc.cyan("--health")}        stats: append honest health metrics (state now / activity window / completeness; never affects exit code)
   ${pc.cyan("--window")} ${pc.dim("SPAN")}  stats --health/--funnel: same window for all requested sections ${pc.dim("(7d | 30d | all; default: 7d)")}
   ${pc.cyan("--json")}          stats --funnel/--health: JSON-only without --prune; conflicts: machine-readable output
-  ${pc.cyan("--into")} ${pc.dim("FILE")}     merge output ${pc.dim("(default: overwrite FILE1 via a temporary file)")}; project import: shared database target
+  ${pc.cyan("--into")} ${pc.dim("FILE")}     merge output ${pc.dim("(default: overwrite FILE1 via a temporary file)")}; project import/push/pull: transfer target
   ${pc.cyan("--key")} ${pc.dim("KEY")}       project import: namespace key ${pc.dim("(slug [a-z0-9-], 1-32); unprefixed nodes become KEY:...")}
+  ${pc.cyan("--project")} ${pc.dim("KEY")}   project push/pull: namespace key ${pc.dim("(push: falls back to MEGAMEMORY_PROJECT/project.key of --from)")}
+  ${pc.cyan("--from")} ${pc.dim("FILE")}     project push: project database; project pull: shared database
   ${pc.cyan("--base")} ${pc.dim("FILE")}     merge ancestor database for 3-way resolution ${pc.dim("(read-only)")}
   ${pc.cyan("--left-label")} ${pc.dim("NAME")}  merge source label ${pc.dim("(default: left)")}
   ${pc.cyan("--right-label")} ${pc.dim("NAME")} merge source label ${pc.dim("(default: right)")}
@@ -104,6 +106,7 @@ ${pc.bold("Examples:")}
   ${pc.dim("$")} megamemory merge main.db feature.db --into merged.db
   ${pc.dim("$")} megamemory project init kaeru && MEGAMEMORY_PROJECT=kaeru megamemory   # one shared db, per-project namespace
   ${pc.dim("$")} megamemory project import old-project.db --key kaeru --into shared.db
+  ${pc.dim("$")} megamemory project push --project kaeru --from project.db --into shared.db   # and pull back with pull --project kaeru --from shared.db --into project.db
   ${pc.dim("$")} megamemory resolve <group-id> --keep left
   ${pc.dim("$")} megamemory consolidate --threshold 0.95 --limit 100 --apply
   ${pc.dim("$")} megamemory eval --file fixtures/eval.jsonl --k 10 --min 0.8
