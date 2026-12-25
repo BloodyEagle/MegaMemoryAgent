@@ -165,7 +165,7 @@ describe("shared db: two projects, one file (план 46 I2–I6)", () => {
     freshDir();
     const kaeru = openWithKey("kaeru");
     const kaeruHolder = await createConcept(kaeru, { name: "Kaeru Handoff", kind: "journal", summary: "kaeru holder" });
-    slotSet(kaeru, "handoff", kaeruHolder.id);
+    slotSet(kaeru, "handoff", kaeruHolder.id!);
     expect(slotGet(kaeru, "handoff").message).toContain("kaeru:kaeru-handoff");
     await kaeru.close();
 
@@ -174,13 +174,13 @@ describe("shared db: two projects, one file (план 46 I2–I6)", () => {
     expect(slotGet(mega, "handoff").message).toContain("not held");
     expect(slotList(mega).slots).toHaveLength(0);
     const megaHolder = await createConcept(mega, { name: "Mega Handoff", kind: "journal", summary: "mega holder" });
-    slotSet(mega, "handoff", megaHolder.id);
+    slotSet(mega, "handoff", megaHolder.id!);
     expect(slotGet(mega, "handoff").message).toContain("megamemory:mega-handoff");
     await mega.close();
 
     const kaeruAgain = openWithKey("kaeru");
     expect(slotList(kaeruAgain).slots).toHaveLength(1);
-    expect(slotList(kaeruAgain).slots[0].node_id).toBe("kaeru:kaeru-handoff");
+    expect(slotList(kaeruAgain).slots[0]!.node_id).toBe("kaeru:kaeru-handoff");
     slotRelease(kaeruAgain, "handoff");
     expect(slotGet(kaeruAgain, "handoff").message).toContain("not held");
     // Слот megamemory не задет релизом kaeru.
