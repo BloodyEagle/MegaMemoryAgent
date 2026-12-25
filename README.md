@@ -175,6 +175,9 @@ megamemory install --target antigravity
 megamemory install --target codex
 megamemory install --target kilo
 megamemory install --target zcode
+megamemory install --target pi
+megamemory install --target dsh
+megamemory install --target bb
 ```
 
 **First semantic setup is automatic by default.** A fresh base without a vector
@@ -215,10 +218,13 @@ workflow files; if configuring by hand, register the stdio command
 |---|---|
 | OpenCode | a `type: "local"` entry whose `command` is an argv array |
 | Claude Code | `mcpServers` with `type: "stdio"`, `command`, `args` |
-| Antigravity | a workspace `mcp_config.json` entry with `command` and `args` |
+| Antigravity | a global `~/.gemini/config/mcp_config.json` entry and a workspace `mcp_config.json` entry, both with `command` and `args` |
 | Codex | a `[mcp_servers.megamemory]` TOML table |
 | Kilo | new JSONC `mcp.megamemory` or legacy `mcpServers` (see below) |
 | ZCode | `~/.zcode/cli/config.json` → `mcp.servers` with `type: "stdio"`, `command`, `args` (global only) |
+| Pi | `<agent-dir>/mcp.json` → `mcpServers` with `command`, `args` (`PI_CODING_AGENT_DIR` or `~/.pi/agent`) |
+| dsh | `$DSH_HOME/cordis.patch.yml` → managed `insert` of `@deepseek-ai/dsh-mcp-client` (stdio, `serverName: megamemory`) |
+| bb | `<cwd>/.mcp.json` → `mcpServers` with `type: "stdio"`, `command`, `args` |
 
 The server resolves `.megamemory/knowledge.db` from the MCP process working
 directory; `--db PATH` / `--db=PATH` in server argv takes precedence over
@@ -227,6 +233,38 @@ to a non-empty `CODEX_HOME`, otherwise to `~/.codex`, and the freshness scan
 below reads the same path (with `~/.codex/AGENTS.md` kept as a fallback
 candidate); OpenCode and Claude Code
 use their client-specific profile paths shown in the installer output.
+
+**Pi installation.** `megamemory install --target pi` writes
+`<agent-dir>/mcp.json` (`mcpServers.megamemory` with `command`/`args`),
+`<agent-dir>/AGENTS.md` and `<agent-dir>/skills/megamemory/SKILL.md`, where
+`<agent-dir>` is `$PI_CODING_AGENT_DIR` when non-empty, otherwise
+`~/.pi/agent`. Existing foreign servers and options are preserved; an existing
+`megamemory` record keeps its extra fields and only `command`/`args` are
+refreshed. Reload Pi (`/reload`) or restart it afterwards.
+
+**dsh installation.** `megamemory install --target dsh` adds a managed block to
+`$DSH_HOME/cordis.patch.yml` (default `~/.dsh`) that inserts an
+`@deepseek-ai/dsh-mcp-client` row (`serverName: megamemory`, `transport: stdio`,
+`command`, `args`, `cwd: !!js process.cwd()`), writes `$DSH_HOME/AGENTS.md` and
+`$DSH_HOME/skills/megamemory/SKILL.md`. The block sits between
+`# >>> megamemory: dsh mcp` and `# <<< megamemory`; repeated installs replace
+only that block and keep foreign patch entries. Restart the dsh profile.
+
+**bb installation.** `megamemory install --target bb` writes `.mcp.json` in the
+current folder (`mcpServers.megamemory` with `type: "stdio"`, `command`,
+`args` — bb reads it per thread folder), plus `<dataDir>/AGENTS.md` and
+`<dataDir>/skills/megamemory/SKILL.md`, where `<dataDir>` is `$BB_DATA_DIR` when
+non-empty, otherwise `~/.bb`. MCP servers in `.mcp.json` are read at thread
+start.
+
+**Skills for Claude Code, Codex and Antigravity.** `install` also places the
+short `skills/megamemory/SKILL.md` into the client skill directory:
+`~/.claude/skills/megamemory/SKILL.md` for Claude Code,
+`~/.agents/skills/megamemory/SKILL.md` for Codex (the current user-scope skill
+root), and `~/.gemini/config/skills/megamemory/SKILL.md` for Antigravity.
+Antigravity additionally gets a global `~/.gemini/config/mcp_config.json` entry
+and global rules in `~/.gemini/AGENTS.md`, while the workspace
+`./mcp_config.json` entry is kept for backward compatibility.
 
 **Universal MCP instructions.** At initialization, the server also sends a
 versioned protocol of at most 400 characters: call `understand` (with
@@ -250,7 +288,11 @@ from installs made before the variable existed),
 global Kilo `~/.config/kilo/AGENTS.md`, global ZCode `~/.zcode/AGENTS.md`,
 `~/.agents/AGENTS.md` (deduplicated against its symlink target by real path),
 then the Kilo rule files `.kilo/rules/megamemory.md` and
-`~/.config/kilo/rules/megamemory.md`. The response carries
+`~/.config/kilo/rules/megamemory.md`. The same scan also covers the new
+targets: `$PI_CODING_AGENT_DIR/AGENTS.md` (or `~/.pi/agent/AGENTS.md`),
+`$DSH_HOME/AGENTS.md` (or `~/.dsh/AGENTS.md`), Antigravity's
+`~/.gemini/AGENTS.md` and bb's `~/.bb/AGENTS.md` (or `$BB_DATA_DIR/AGENTS.md`).
+The response carries
 `instructions_stale`, `instructions_version` and `server_version`; no managed
 instruction file means `false / null`. The flag fires only when the found
 block is **older** than the running server (2.12.4): update the package,

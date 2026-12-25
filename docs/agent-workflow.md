@@ -28,6 +28,14 @@ T0 принят как эмпирически неподтверждённый; 
 наш хук: MCP-сервер, правила и скилл остаются. Схема MCP подтверждена живым
 конфигом; инъекция контекста хука опирается на документированную схему hooks —
 эмпирическая приёмка на живой машине обязательна.
+Цели `--target pi`, `--target dsh`, `--target bb` пишут MCP-запись, управляемый
+блок правил в `AGENTS.md` и короткий скилл: Pi — в `<agent-dir>` (`$PI_CODING_AGENT_DIR`
+или `~/.pi/agent`), dsh — managed-блок `insert` строки `@deepseek-ai/dsh-mcp-client`
+в `$DSH_HOME/cordis.patch.yml` плюс файлы в `$DSH_HOME`, bb — `.mcp.json` в папке
+треда плюс файлы в `<dataDir>` (`$BB_DATA_DIR` или `~/.bb`). Цели `claudecode`,
+`codex` и `antigravity` дополнительно ставят скилл в свои пользовательские каталоги
+скиллов (`~/.claude/skills`, `~/.agents/skills`, `~/.gemini/config/skills`), а
+`antigravity` — ещё глобальный `~/.gemini/config/mcp_config.json` и `~/.gemini/AGENTS.md`.
 MCP `instructions` при инициализации передаёт универсальное ядро с текущей версией
 длиной ≤400 символов (`understand`, `include_source`, `stale_warning`, `create_concept`
 с `evidence`, `link`, `next.record`); это страховка для поддерживающих клиентов,

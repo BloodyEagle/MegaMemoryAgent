@@ -46,12 +46,21 @@ const realHomes = [...new Set([process.env.HOME, process.env.USERPROFILE, os.hom
 const realConfigPaths = [
   ...realHomes.flatMap((home) => [
     path.join(home, ".claude.json"), path.join(home, ".claude", "CLAUDE.md"),
+    path.join(home, ".claude", "skills", "megamemory", "SKILL.md"),
     path.join(home, ".codex", "config.toml"), path.join(home, ".codex", "AGENTS.md"),
     path.join(home, ".config", "kilo", "kilo.jsonc"), path.join(home, ".config", "kilo", "AGENTS.md"),
     path.join(home, ".kilocode", "mcp_settings.json"), path.join(home, ".kilocode", "settings", "mcp_settings.json"),
     path.join(home, ".config", "opencode", "opencode.json"), path.join(home, ".config", "opencode", "AGENTS.md"),
     path.join(home, ".zcode", "cli", "config.json"), path.join(home, ".zcode", "AGENTS.md"),
     path.join(home, ".zcode", "skills", "megamemory", "SKILL.md"),
+    path.join(home, ".pi", "agent", "mcp.json"), path.join(home, ".pi", "agent", "AGENTS.md"),
+    path.join(home, ".pi", "agent", "skills", "megamemory", "SKILL.md"),
+    path.join(home, ".dsh", "cordis.patch.yml"), path.join(home, ".dsh", "AGENTS.md"),
+    path.join(home, ".dsh", "skills", "megamemory", "SKILL.md"),
+    path.join(home, ".bb", "AGENTS.md"), path.join(home, ".bb", "skills", "megamemory", "SKILL.md"),
+    path.join(home, ".agents", "skills", "megamemory", "SKILL.md"),
+    path.join(home, ".gemini", "AGENTS.md"), path.join(home, ".gemini", "config", "mcp_config.json"),
+    path.join(home, ".gemini", "config", "skills", "megamemory", "SKILL.md"),
   ]),
   ...[process.env.APPDATA, process.env.LOCALAPPDATA].filter((dir): dir is string => Boolean(dir)).flatMap((dir) => [
     path.join(dir, "Code", "User", "globalStorage", "kilocode.kilo-code", "settings", "mcp_settings.json"),
@@ -102,6 +111,9 @@ async function loadInstallModule(sandbox: Sandbox) {
     OPENCODE_CONFIG_DIR: sandbox.opencodeDir,
     CODEX_HOME: path.join(sandbox.homeDir, ".codex"),
     CLAUDE_CONFIG_DIR: path.join(sandbox.homeDir, ".claude"),
+    PI_CODING_AGENT_DIR: path.join(sandbox.homeDir, ".pi", "agent"),
+    DSH_HOME: path.join(sandbox.homeDir, ".dsh"),
+    BB_DATA_DIR: path.join(sandbox.homeDir, ".bb"),
     MEGAMEMORY_DB_PATH: path.join(sandbox.root, "never-opened.db"),
   })) vi.stubEnv(key, value);
   process.chdir(sandbox.workspaceDir);
@@ -127,7 +139,7 @@ afterEach(() => {
 });
 
 describe("runInstall", () => {
-  it.each(["opencode", "claudecode", "antigravity", "codex", "kilo", "zcode", "opencode,zcode,kilo"])(
+  it.each(["opencode", "claudecode", "antigravity", "codex", "kilo", "zcode", "pi", "dsh", "bb", "opencode,zcode,kilo", "pi,dsh,bb"])(
     "prints once-per-project reembed advice once for successful target(s) %s", async (targets) => {
       const sandbox = makeSandbox();
       fs.writeFileSync(path.join(sandbox.workspaceDir, "kilo.jsonc"), "{}\n", "utf8");

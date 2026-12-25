@@ -13,3 +13,7 @@ fixtures/sha256sums.txt text eol=lf
 # Workflow-договор печатается CLI байт в байт (ровно один завершающий LF) — LF
 # на всех платформах, независимо от core.autocrlf.
 docs/agent-workflow.md text eol=lf
+# >>> megamemory:sync (managed block — не править вручную)
+# megamemory:origin=append
+.megamemory/shared.db binary
+# <<< megamemory:sync
