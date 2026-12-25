@@ -575,8 +575,13 @@ export async function checkFreshness(
   };
 
   const normRoot = absKey(path.resolve(root));
+  // План 46 S8: портабельный pin ("" или repo-относительный, не абсолютный)
+  // резолвится от корня ТЕКУЩЕЙ проверки — он по построению тот же репозиторий.
+  // Абсолютный pin сравнивается как раньше (чужой worktree → other_repo).
   const sameRoot = (pin: string | null | undefined): boolean =>
-    pin == null ? true : absKey(path.resolve(pin)) === normRoot;
+    pin == null || pin === "" || !path.isAbsolute(pin)
+      ? true
+      : absKey(path.resolve(pin)) === normRoot;
 
   for (const entry of relatedRecords.values()) {
     if (entry.record === "node") {
