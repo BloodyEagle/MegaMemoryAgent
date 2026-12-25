@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { KnowledgeDB } from "../db.js";
-import { createConcept, link, slotSet, slotGet, slotList, slotRelease, taskAdd, understand } from "../tools.js";
+import { createConcept, link, slotSet, slotGet, slotList, slotRelease, taskAdd, understand, projectInfo } from "../tools.js";
 import { provenanceTrace } from "../provenance.js";
 import { cleanupDir } from "./helpers/cleanup.js";
 
@@ -210,5 +210,34 @@ describe("shared db: two projects, one file (план 46 I2–I6)", () => {
     expect(text).toContain("kaeru:zebra-module");
     expect(text).toContain("megamemory:zebra-module");
     await mega.close();
+  });
+
+  it("project_info: passport counts per namespace, cross edges, no filtering", async () => {
+    freshDir();
+    const db = openWithKey("kaeru");
+    db.insertNode({ id: "kaeru:a", name: "A", kind: "feature", summary: "kaeru node a" });
+    db.insertNode({ id: "kaeru:b", name: "B", kind: "feature", summary: "kaeru node b" });
+    db.insertNode({ id: "plain", name: "Plain", kind: "feature", summary: "unprefixed legacy node" });
+    db.insertNode({ id: "megamemory:m", name: "M", kind: "feature", summary: "mega node m" });
+    db.insertEdge({ from_id: "kaeru:a", to_id: "kaeru:b", relation: "connects_to", description: "same project" });
+    db.insertEdge({ from_id: "kaeru:a", to_id: "megamemory:m", relation: "connects_to", description: "cross-project bridge" });
+    const info = projectInfo(db, "C:/repo/kaeru");
+    expect(info.project_key).toBe("kaeru");
+    expect(info.db_path).toBe(db.dbPath);
+    expect(info.repo_path).toBe("C:/repo/kaeru");
+    expect(info.nodes_in_project).toBe(2);
+    expect(info.cross_project_edges).toBe(1);
+    expect(info.projects).toEqual([
+      { key: "kaeru", nodes: 2 },
+      { key: "megamemory", nodes: 1 },
+    ]);
+    // Процесс без проекта видит ту же базу без фильтров, «свой» скоп — беспрефиксный.
+    const plain = openWithKey("");
+    const infoPlain = projectInfo(plain, "C:/repo/kaeru");
+    expect(infoPlain.project_key).toBe("");
+    expect(infoPlain.nodes_in_project).toBe(1);
+    expect(infoPlain.cross_project_edges).toBe(1);
+    await plain.close();
+    await db.close();
   });
 });

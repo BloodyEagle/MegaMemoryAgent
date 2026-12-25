@@ -90,7 +90,7 @@ import type { TaskContextView } from "./types.js";
 // сохраняет существующих импортёров (index.ts, concept-profile.ts, web.ts,
 // passport.ts, digest.ts, export.ts, тесты). import даёт локальные имена.
 import { formatError, makeId, disambiguateId, parseFileRefs, parseStatusScope } from "./id-text.js";
-import { prefixNodeId, projectOfNodeId } from "./project-key.js";
+import { prefixNodeId, projectOfNodeId, isCrossProjectEdge } from "./project-key.js";
 export { formatError, makeId, disambiguateId, parseFileRefs, parseStatusScope } from "./id-text.js";
 
 // ---- Epistemic transitions (plan 1 §5.2) ----
@@ -3435,5 +3435,53 @@ export function board(db: KnowledgeDB, input: { done_cursor?: string; done_limit
     summary: `${output.open} open, ${output.overdue} overdue. Top: ${
       openCol.cards.slice(0, 3).map((c) => c.name).join("; ") || "nothing burning"
     }.`,
+  };
+}
+
+// ---- Project info (план 46 S4) ----
+
+export interface ProjectInfoResult {
+  project_key: string;
+  db_path: string;
+  repo_path: string;
+  nodes_in_project: number;
+  cross_project_edges: number;
+  /** Все префиксованные namespace базы — «кто живёт в общей базе». */
+  projects: Array<{ key: string; nodes: number }>;
+}
+
+/**
+ * Read-only паспорт проекта в этой базе. Счётчики считаются по префиксу ID
+ * при вызове (без новых индексов/таблиц); изоляции данные не получают —
+ * план 46 §3.
+ */
+export function projectInfo(db: KnowledgeDB, repoPath: string): ProjectInfoResult {
+  const expected = db.projectKey === "" ? undefined : db.projectKey;
+  const rows = db.execSqlAll("SELECT id FROM nodes WHERE removed_at IS NULL") as Array<{ id: string }>;
+  const counts = new Map<string, number>();
+  let own = 0;
+  for (const { id } of rows) {
+    const project = projectOfNodeId(id) ?? "";
+    counts.set(project, (counts.get(project) ?? 0) + 1);
+    if ((project || undefined) === expected) own += 1;
+  }
+  const edges = db.execSqlAll(
+    "SELECT from_id, to_id FROM edges WHERE removed_at IS NULL"
+  ) as Array<{ from_id: string; to_id: string }>;
+  let cross = 0;
+  for (const edge of edges) {
+    if (isCrossProjectEdge(edge.from_id, edge.to_id)) cross += 1;
+  }
+  const projects = [...counts.entries()]
+    .filter(([key]) => key !== "")
+    .map(([key, nodes]) => ({ key, nodes }))
+    .sort((a, b) => a.key.localeCompare(b.key));
+  return {
+    project_key: db.projectKey,
+    db_path: db.dbPath,
+    repo_path: repoPath,
+    nodes_in_project: own,
+    cross_project_edges: cross,
+    projects,
   };
 }

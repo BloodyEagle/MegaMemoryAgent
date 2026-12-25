@@ -30,7 +30,7 @@ const MCP_INSTRUCTIONS = `MegaMemory ${VERSION}: перед задачей вы�
 
 const HELP = buildHelp(VERSION);
 
-const KNOWN_COMMANDS = new Set(["install", "hooks", "sync", "serve", "stats", "merge", "conflicts", "resolve", "repair-ids", "migrate", "reembed", "consolidate", "digest", "export", "doctor", "eval", "guide", "bench", "expire", "telemetry-report", "--help", "-h", "--version", "-v"]);
+const KNOWN_COMMANDS = new Set(["install", "hooks", "sync", "project", "serve", "stats", "merge", "conflicts", "resolve", "repair-ids", "migrate", "reembed", "consolidate", "digest", "export", "doctor", "eval", "guide", "bench", "expire", "telemetry-report", "--help", "-h", "--version", "-v"]);
 
 function parseFlags(args: string[]): { port?: number; rawPort?: string; host?: string } {
   // W3.3: строгий разбор --port — поддержка `--port=N`, отказ на пустом
@@ -87,6 +87,18 @@ switch (cmd) {
     try {
       const { runSync } = await import("./sync-cli.js");
       await runSync(commandArgs);
+      process.exit(0);
+    } catch (err) {
+      errorBold(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
+    break;
+  }
+
+  case "project": {
+    try {
+      const { runProject } = await import("./project-cli.js");
+      await runProject(commandArgs);
       process.exit(0);
     } catch (err) {
       errorBold(err instanceof Error ? err.message : String(err));
@@ -301,7 +313,7 @@ async function startMcpServer() {
   );
   const { z } = await import("zod");
   const { openStartupDatabase, autoMigrateIfNeeded, describeAutoMigration, describeSchemaRepair } = await import("./auto-migrate.js");
-  const { understand, getConcept, createConcept, updateConcept, link, removeConcept, listRoots, listConflicts, resolveConflict, formatError, measureMcpPayload, trailSave, trailSaveWithPassport, trailGet, trailRefresh, trailExtend, slotSet, slotGet, slotRelease, slotList, taskAdd, taskDone, board } =
+  const { understand, getConcept, createConcept, updateConcept, link, removeConcept, listRoots, listConflicts, resolveConflict, formatError, measureMcpPayload, trailSave, trailSaveWithPassport, trailGet, trailRefresh, trailExtend, slotSet, slotGet, slotRelease, slotList, taskAdd, taskDone, board, projectInfo } =
     await import("./tools.js");
   const { provenanceTrace, provenanceAudit } = await import("./provenance.js");
   const { branchConceptToolArgs, getConceptBatch, getConceptProfile, MAX_CONTEXT_EPOCH_LENGTH, ORIENTATION_DEFAULT_TOKENS, EVIDENCE_DEFAULT_TOKENS, BATCH_DEFAULT_TOKENS } = await import(
@@ -445,7 +457,7 @@ async function startMcpServer() {
     };
   }
 
-  // ---- MEGAMEMORY_TOOLS: поверхность из 26 инструментов (план 26 §1) ----
+  // ---- MEGAMEMORY_TOOLS: поверхность инструментов (план 26 §1; план 46 +project_info) ----
   // Фильтр ДО регистрации: состав tools/list честно отражает поверхность,
   // динамической регистрации нет. Дефолт не меняется: без переменной — все 26.
   const surface = parseToolSurface(process.env.MEGAMEMORY_TOOLS);
@@ -1672,6 +1684,36 @@ async function startMcpServer() {
       } catch (err) {
         timeline.log({
           tool: "board",
+          params: {},
+          result_summary: err instanceof Error ? err.message : String(err),
+          is_write: false,
+          is_error: true,
+          affected_ids: [],
+        });
+        return formatError(err);
+      }
+    }
+  );
+
+  tool(
+    "project_info",
+    "Read-only project passport of this process: project_key, db/repo paths, nodes_in_project and cross_project_edges counters by id prefixes, and the list of project namespaces living in this shared database. No data filtering — plan 46 keeps one shared graph.",
+    {},
+    async () => {
+      try {
+        const result = projectInfo(db, REPO_PATH);
+        timeline.log({
+          tool: "project_info",
+          params: {},
+          result_summary: `key=${result.project_key}, own=${result.nodes_in_project}, cross=${result.cross_project_edges}, projects=${result.projects.length}`,
+          is_write: false,
+          is_error: false,
+          affected_ids: [],
+        });
+        return { content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }] };
+      } catch (err) {
+        timeline.log({
+          tool: "project_info",
           params: {},
           result_summary: err instanceof Error ? err.message : String(err),
           is_write: false,

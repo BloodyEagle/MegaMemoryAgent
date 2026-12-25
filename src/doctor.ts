@@ -9,6 +9,7 @@ import { probeFtsHealth, type FtsHealth } from "./fts-health.js";
 import { computeHealth, formatHealthSummary } from "./health.js";
 import { digestPendingParents } from "./digest.js";
 import { sessionize, timelineTsString } from "./sessions.js";
+import { resolveProjectKey } from "./project-key.js";
 
 function noRecordsWarning(db: KnowledgeDB): string | undefined {
   if (!db.execSqlFirst("SELECT 1 FROM nodes WHERE removed_at IS NULL LIMIT 1")) return undefined;
@@ -241,6 +242,21 @@ export function runDoctor(db: KnowledgeDB): {
       ? `v${userVersion} (matches SCHEMA_VERSION)`
       : `v${userVersion}, expected ${SCHEMA_VERSION} — reopen the db (migration runs on open)`
   );
+
+  // План 46 S6: ключ проекта в отчёте — одна строка, только когда задан
+  // (env/config). Невалидный конфиг — «проблема» в отчёте, не падение doctor.
+  try {
+    const projectKey = resolveProjectKey(db.dbPath);
+    if (projectKey) {
+      add(
+        "project key",
+        true,
+        `"${projectKey}" — новые узлы получают префикс ${projectKey}:, слоты скоплены по проекту`
+      );
+    }
+  } catch (err) {
+    add("project key", false, err instanceof Error ? err.message : String(err));
+  }
 
   // schema_version
   const version = db.getMetaValue("schema_version");
