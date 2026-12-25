@@ -1,5 +1,57 @@
 # Changelog
 
+## 2.18.0 (2026-12-25)
+
+### Added
+
+- Multiple projects in one shared database (the "kaeru mode"): each MCP process
+  points at the same `MEGAMEMORY_DB_PATH` and carries a project key
+  (`MEGAMEMORY_PROJECT` env → `project.key` in `<dbDir>/megamemory.config.json` →
+  empty). New nodes get the namespace prefix `<key>:<slug>`, so two projects can
+  coexist with identical names and identical relative `file_refs`; cross-project
+  links are plain edges that `provenance_trace` follows as usual. Search, merge,
+  sync and doctor are not filtered — one shared graph, no ACL yet.
+- `megamemory project` CLI: `init [KEY]` (config key + root node), `import
+  <SOURCE.db> --key KEY --into SHARED.db [--dry-run]`, `push --project KEY
+  --from PROJECT.db --into SHARED.db [--dry-run]`, `pull --project KEY --from
+  SHARED.db --into PROJECT.db [--dry-run]`. Import/push snapshot the source with
+  `VACUUM INTO` (WAL included), rewrite all unprefixed ids to `<key>:…` with
+  edges, slots, supports and portable `file_refs` following, and apply the
+  result into the shared database in place (merge engine + sync-apply; the
+  shared file is never renamed or replaced). Idempotent; the source database is
+  never modified; bare old ids are deliberately not aliased across projects.
+- `project pull` copies the project namespace back out (nodes, root node,
+  inner edges, slots, artifact observations, status history, complete trails,
+  supports, digest sources, audit runs, vectors) and leaves one deterministic
+  pointer memo per cross-project bridge (`<key>:cross-ref-<hash>`, kind
+  `journal`) instead of copying foreign knowledge; locally divergent node
+  versions are kept and counted, never overwritten.
+- Read-only MCP tool `project_info` (tool surface is now 27): this process's
+  project key, db/repo paths, node counts per namespace, cross-project edge
+  count, and the list of project namespaces living in the database.
+- Portable artifact pins (plan 46 S8): `repo_path` in `node_artifacts` and
+  `file_refs` inside a repository are stored repo-relative (POSIX separators);
+  `check_artifacts` resolves the absolute root at check time (explicit cwd/repo
+  → nearest `.git` upward → stored relative dir). Legacy absolute pins keep
+  resolving and migrate to portable pins on re-check; `doctor` converts and
+  reports them (`artifact paths` check); `freshness` treats relative pins as
+  same-root.
+- `doctor` reports the active project key (`project key` check) when one is set
+  for the database directory.
+
+### Behaviour changes
+
+- Role slots are scoped per project key (`slot_set`/`slot_get`/`slot_release`/
+  `slot_list` and the `list_roots` overview use this process's key); without
+  `MEGAMEMORY_PROJECT` the key is empty and behavior is unchanged.
+- Duplicate detection (`create_concept`) and evidence-anchor reuse
+  (`evidence: [{ref}]`) are namespace-scoped: identical concept names in two
+  projects of one database are legitimate separate nodes, and each project gets
+  its own anchor for the same file reference instead of writing into a foreign
+  node.
+- Invalid `MEGAMEMORY_PROJECT` / `project.key` values refuse startup and
+  `project init` with an explicit error instead of being silently normalized.
+
 ## 2.17.0 (2026-12-22)
 
 ### Added
