@@ -261,7 +261,7 @@ export function readProjectHooksConfig(
   };
 }
 
-function writeFileAtomic(filePath: string, content: string): void {
+export function writeConfigFileAtomic(filePath: string, content: string): void {
   const dir = path.dirname(filePath);
   const tmpName = `.megamemory.config.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`;
   const tmpPath = path.join(dir, tmpName);
@@ -348,6 +348,6 @@ export function writeProjectHooksConfig(
     hooks: existingHooks,
   };
 
-  writeFileAtomic(filePath, `${JSON.stringify(nextRoot, null, 2)}\n`);
+  writeConfigFileAtomic(filePath, `${JSON.stringify(nextRoot, null, 2)}\n`);
   return next;
 }

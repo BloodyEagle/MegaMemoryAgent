@@ -5,6 +5,7 @@ import { spawn } from "node:child_process";
 import type { KnowledgeDB } from "./db.js";
 // 2.1.13 F2: разбор ссылок — один модуль для check_artifacts и bench.
 import { classifyRef, parseRef } from "./refs.js";
+import { resolveRepoRoot, toPortableRepoPath } from "./db-path.js";
 import { parseJsonArrayOfStrings } from "./json-refs.js";
 import type {
   CheckArtifactsInput,
@@ -282,21 +283,37 @@ export async function checkArtifacts(
       const before = observationSnapshot(observations);
       const row = observations.find((r) => r.kind === kind && r.ref === ref);
 
-      // 2.1.12 F2: репозиторий для git:-ref — явный input.repo, затем
-      // закреплённый на строке (первое разрешение), затем каталог базы.
-      // Решение пишется обратно в repo_path: следующие проверки идут туда
-      // даже из другого cwd. R-04: файловые и git_blob-ссылки закрепляются
-      // так же — корень, от которого резолвится относительный путь, пишется
-      // в repo_path при первом наблюдении и переопределяется только явным
-      // cwd в вызове.
+      // 2.1.12 F2 + план 46 S8: репозиторий для git:-ref — явный input.repo,
+      // затем закреплённая строка, затем каталог базы. Файловые и git_blob-
+      // ссылки закрепляются так же. План 46 S8: закрепление хранится как
+      // ПОРТАБЕЛЬНЫЙ идентификатор каталога внутри корня репо ("" — корень,
+      // "packages/api" — подкаталог); абсолютный корень вычисляется в момент
+      // проверки: явный cwd/repo (точка старта поиска .git вверх) или каталог
+      // базы → join(stored). Старые абсолютные закрепления продолжают
+      // резолвиться как раньше и при первой перепроверке переводятся на
+      // портабельные, если у них нашёлся корень репо.
+      const storedPin = row?.repo_path ?? null;
+      const explicitDir = kind === "git_ref" ? (input.repo ?? null) : explicitCwd;
+      const defaultDir = kind === "git_ref" ? path.dirname(db.dbPath) : cwd;
+      const resolveBase = (): string => {
+        if (storedPin !== null && !path.isAbsolute(storedPin)) {
+          // Портабельный pin: структура каталогов должна пережить переезд
+          // репозитория, поэтому явный cwd — точка старта поиска корня.
+          const root = resolveRepoRoot(explicitDir ?? defaultDir) ?? (explicitDir ?? defaultDir);
+          return path.join(root, storedPin);
+        }
+        if (explicitDir) return path.resolve(explicitDir);
+        if (storedPin === null) return defaultDir;
+        return storedPin; // legacy: абсолютное закрепление первого наблюдателя
+      };
       let repoUsed: string | null = null;
       let baseUsed: string;
       let fresh: { digest: string; size: number } | null;
       if (kind === "git_blob") {
-        baseUsed = explicitCwd ?? row?.repo_path ?? cwd;
+        baseUsed = resolveBase();
         fresh = await hashGitBlob(rev!, ref, baseUsed);
       } else if (kind === "git_ref") {
-        repoUsed = input.repo ?? row?.repo_path ?? path.dirname(db.dbPath);
+        repoUsed = resolveBase();
         baseUsed = repoUsed;
         const sha = await resolveGitRefSha(scheme!, name!, repoUsed);
         fresh = sha ? { digest: sha, size: 0 } : null;
@@ -306,12 +323,14 @@ export async function checkArtifacts(
         // хеша — хешируется файл целиком. Ключ строки (kind, ref) остаётся
         // сырой ссылкой: переименование породило бы дубли и сломало baselines.
         const parsed = parseRef(ref);
-        baseUsed = explicitCwd ?? row?.repo_path ?? cwd;
+        baseUsed = resolveBase();
         fresh = await hashFile(
           path.isAbsolute(parsed.path) ? parsed.path : path.resolve(baseUsed, parsed.path)
         );
       }
-      const repoPin = { repo_path: baseUsed };
+      // Pin: портабельный, когда каталог лежит внутри найденного корня репо —
+      // это же и ленивая миграция старых абсолютных закреплений (план 46 S8.3).
+      const repoPin = { repo_path: toPortableRepoPath(baseUsed) ?? baseUsed };
       const writeObservation = (next: NodeArtifactRow): void => {
         db.runInTransaction(() => {
           const current = db.getNode(nodeId);

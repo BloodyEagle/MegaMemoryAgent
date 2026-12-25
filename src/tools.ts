@@ -90,6 +90,8 @@ import type { TaskContextView } from "./types.js";
 // сохраняет существующих импортёров (index.ts, concept-profile.ts, web.ts,
 // passport.ts, digest.ts, export.ts, тесты). import даёт локальные имена.
 import { formatError, makeId, disambiguateId, parseFileRefs, parseStatusScope } from "./id-text.js";
+import { prefixNodeId, projectOfNodeId, isCrossProjectEdge } from "./project-key.js";
+import { toPortableFileRefs } from "./db-path.js";
 export { formatError, makeId, disambiguateId, parseFileRefs, parseStatusScope } from "./id-text.js";
 
 // ---- Epistemic transitions (plan 1 §5.2) ----
@@ -1828,13 +1830,20 @@ export function findDuplicateConcept(
   db: KnowledgeDB,
   opts: { name: string; embedding: Buffer | null; threshold: number }
 ): DuplicateHit | null {
+  // План 46 S2: дедуп работает внутри namespace. Одинаковые имена в разных
+  // проектах одной базы — легальные разные узлы (инвариант I3), а не
+  // дубликаты; чужие векторы тоже не матчатся. Без проекта ("" — режим
+  // совместимости) скопом считаются только беспрефиксные узлы, поведение на
+  // старых базах не меняется.
+  const expectedProject = db.projectKey === "" ? undefined : db.projectKey;
+  const inProject = (id: string): boolean => projectOfNodeId(id) === expectedProject;
   const nameKey = normalizeNameForDedupe(opts.name);
   if (nameKey) {
     const rows = db.execSqlAll(
       "SELECT id, name FROM nodes WHERE removed_at IS NULL"
     ) as Array<{ id: string; name: string }>;
     for (const row of rows) {
-      if (normalizeNameForDedupe(row.name) === nameKey) {
+      if (inProject(row.id) && normalizeNameForDedupe(row.name) === nameKey) {
         return { id: row.id, similarity: 1, matched_by: "name" };
       }
     }
@@ -1843,7 +1852,7 @@ export function findDuplicateConcept(
   if (!opts.embedding || opts.embedding.length === 0) return null;
   const hits = findTopK(
     opts.embedding,
-    db.getAllActiveNodesWithEmbeddings(),
+    db.getAllActiveNodesWithEmbeddings().filter((node) => inProject(node.id)),
     3
   );
   for (const hit of hits) {
@@ -1903,7 +1912,10 @@ export async function createConcept(
   }
 
   const parentId = input.parent_id === "" ? undefined : input.parent_id;
-  let id = makeId(input.name, parentId);
+  // План 46 S2: при заданном ключе проекта новые узлы получают namespace
+  // `<key>:...` — два проекта одной базы не перетирают одинаковые slug'и.
+  // prefixNodeId идемпотентен: parent с чужим/своим префиксом наследует его.
+  let id = prefixNodeId(makeId(input.name, parentId), db.projectKey);
 
   // Same slug but a different name → disambiguate with a name-hash suffix.
   // Same slug and same name stays an "already exists" error (use update_concept).
@@ -2005,7 +2017,7 @@ export async function createConcept(
       }
       continue;
     }
-    const factId = makeId(ref);
+    const factId = prefixNodeId(makeId(ref), db.projectKey);
     const finalFactId = db.nodeExists(factId) ? disambiguateId(factId, ref) : factId;
     if (!usedEvidenceIds.has(finalFactId)) {
       factNodesToCreate.push({ id: finalFactId, name: ref, embedding: null, generationAtEmbed: null });
@@ -2039,7 +2051,7 @@ export async function createConcept(
         }
         continue;
       }
-      const baseFactId = makeId(ref);
+      const baseFactId = prefixNodeId(makeId(ref), db.projectKey);
       const factId = db.nodeExists(baseFactId)
         ? disambiguateId(baseFactId, ref)
         : baseFactId;
@@ -2183,7 +2195,11 @@ export async function createConcept(
         kind: input.kind,
         summary: input.summary,
         why: input.why ?? null,
-        file_refs: input.file_refs ? JSON.stringify(input.file_refs) : null,
+        // План 46 S8: абсолютный путь внутри корня репо пишется
+        // repo-относительным — общий shared.db переносим между машинами.
+        file_refs: input.file_refs
+          ? JSON.stringify(toPortableFileRefs(input.file_refs, db.dbPath))
+          : null,
         parent_id: parentId ?? null,
         created_by_task: input.created_by_task ?? null,
         embedding,
@@ -2764,8 +2780,9 @@ export function listRoots(
     valid_until: root.valid_until ?? null,
   }));
   // Plan 2 §2/§3: role slots go FIRST in the startup digest, then the top-5
-  // of the task board by rot — the burning, not the fresh.
-  const slots = db.listSlots("").map((s) => ({
+  // of the task board by rot — the burning, not the fresh. План 46 S3: скоп
+  // по ключу проекта — стартовый экран не смешивает handoff разных проектов.
+  const slots = db.listSlots(db.projectKey).map((s) => ({
     role: s.role,
     node_id: s.node_id,
     node_name: s.node_name,
@@ -3012,7 +3029,10 @@ export async function resolveConflict(
     summary: input.resolved.summary,
   };
   if (input.resolved.why !== undefined) changes.why = input.resolved.why;
-  if (input.resolved.file_refs !== undefined) changes.file_refs = input.resolved.file_refs;
+  if (input.resolved.file_refs !== undefined) {
+    // План 46 S8: те же портабельные ссылки, что и при создании (см. createConcept).
+    changes.file_refs = toPortableFileRefs(input.resolved.file_refs, db.dbPath);
+  }
 
   db.runInTransaction(() => {
     // Rename the base back to the original clean ID first — переименование
@@ -3335,7 +3355,9 @@ export function slotSet(
   role: string,
   nodeId: string
 ): { message: string } {
-  const result = db.setSlot("", role, nodeId);
+  // План 46 S3: слоты скоплены по ключу проекта (PK (project, role)) —
+  // два проекта одной базы держат handoff независимо.
+  const result = db.setSlot(db.projectKey, role, nodeId);
   if (result.noop) {
     return { message: `Node "${nodeId}" already holds role "${role}" — no-op.` };
   }
@@ -3347,7 +3369,7 @@ export function slotSet(
 }
 
 export function slotGet(db: KnowledgeDB, role: string): { message: string } {
-  const slot = db.getSlot("", role);
+  const slot = db.getSlot(db.projectKey, role);
   if (!slot) {
     return { message: `Role "${role}" is not held by anyone.` };
   }
@@ -3357,7 +3379,7 @@ export function slotGet(db: KnowledgeDB, role: string): { message: string } {
 }
 
 export function slotRelease(db: KnowledgeDB, role: string): { message: string } {
-  const released = db.releaseSlot("", role);
+  const released = db.releaseSlot(db.projectKey, role);
   return {
     message: released
       ? `Role "${role}" released. The previous holder node is untouched.`
@@ -3368,7 +3390,7 @@ export function slotRelease(db: KnowledgeDB, role: string): { message: string } 
 export function slotList(db: KnowledgeDB): {
   slots: Array<{ role: string; node_id: string; node_name: string; updated_at: string }>;
 } {
-  return { slots: db.listSlots("") };
+  return { slots: db.listSlots(db.projectKey) };
 }
 
 // ---- Task board ----
@@ -3384,7 +3406,7 @@ export function taskAdd(
   if (due && Number.isNaN(Date.parse(due))) {
     throw new Error(`due "${due}" is not a parseable date.`);
   }
-  const id = makeId(name);
+  const id = prefixNodeId(makeId(name), db.projectKey);
   if (db.nodeExists(id)) {
     throw new Error(`Concept "${id}" already exists. Use update_concept or a different name.`);
   }
@@ -3421,5 +3443,53 @@ export function board(db: KnowledgeDB, input: { done_cursor?: string; done_limit
     summary: `${output.open} open, ${output.overdue} overdue. Top: ${
       openCol.cards.slice(0, 3).map((c) => c.name).join("; ") || "nothing burning"
     }.`,
+  };
+}
+
+// ---- Project info (план 46 S4) ----
+
+export interface ProjectInfoResult {
+  project_key: string;
+  db_path: string;
+  repo_path: string;
+  nodes_in_project: number;
+  cross_project_edges: number;
+  /** Все префиксованные namespace базы — «кто живёт в общей базе». */
+  projects: Array<{ key: string; nodes: number }>;
+}
+
+/**
+ * Read-only паспорт проекта в этой базе. Счётчики считаются по префиксу ID
+ * при вызове (без новых индексов/таблиц); изоляции данные не получают —
+ * план 46 §3.
+ */
+export function projectInfo(db: KnowledgeDB, repoPath: string): ProjectInfoResult {
+  const expected = db.projectKey === "" ? undefined : db.projectKey;
+  const rows = db.execSqlAll("SELECT id FROM nodes WHERE removed_at IS NULL") as Array<{ id: string }>;
+  const counts = new Map<string, number>();
+  let own = 0;
+  for (const { id } of rows) {
+    const project = projectOfNodeId(id) ?? "";
+    counts.set(project, (counts.get(project) ?? 0) + 1);
+    if ((project || undefined) === expected) own += 1;
+  }
+  const edges = db.execSqlAll(
+    "SELECT from_id, to_id FROM edges WHERE removed_at IS NULL"
+  ) as Array<{ from_id: string; to_id: string }>;
+  let cross = 0;
+  for (const edge of edges) {
+    if (isCrossProjectEdge(edge.from_id, edge.to_id)) cross += 1;
+  }
+  const projects = [...counts.entries()]
+    .filter(([key]) => key !== "")
+    .map(([key, nodes]) => ({ key, nodes }))
+    .sort((a, b) => a.key.localeCompare(b.key));
+  return {
+    project_key: db.projectKey,
+    db_path: db.dbPath,
+    repo_path: repoPath,
+    nodes_in_project: own,
+    cross_project_edges: cross,
+    projects,
   };
 }

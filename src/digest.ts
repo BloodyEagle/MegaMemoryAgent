@@ -1,6 +1,7 @@
 import type { KnowledgeDB } from "./db.js";
 import { embeddingText, embedForStorage } from "./embeddings.js";
 import { makeId } from "./tools.js";
+import { prefixNodeId } from "./project-key.js";
 import { clipText } from "./text-clip.js";
 import { computeDigestPriority } from "./digest-priority.js";
 import {
@@ -72,7 +73,10 @@ export async function buildDigest(
   const children = digestEligibleChildren(db, moduleId);
   const envelope = sourceEnvelope(module, children);
   const name = digestName(module.name);
-  const digestId = makeId(name, moduleId);
+  // План 46 S2: дайджест наследует namespace родителя; для старого
+  // беспрефиксного модуля при заданном ключе получает свой. prefixNodeId
+  // идемпотентен — повторный build не наращивает префиксы.
+  const digestId = prefixNodeId(makeId(name, moduleId), db.projectKey);
 
   // Summary: name — truncated summary per child, capped. The whitespace
   // normalization stays BEFORE the clip (plan 36 T1): one clipText formula
@@ -254,7 +258,7 @@ export function planDigests(
     const existing = existingDigest(db, id);
     build.push({
       moduleId: id,
-      digestId: existing ?? makeId(`${db.getNode(id)?.name ?? id} — digest`, id),
+      digestId: existing ?? prefixNodeId(makeId(`${db.getNode(id)?.name ?? id} — digest`, id), db.projectKey),
       created: existing === undefined,
       children,
     });

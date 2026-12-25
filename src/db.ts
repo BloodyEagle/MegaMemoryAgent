@@ -199,6 +199,12 @@ const sameVectorProfile = (a: string, b: string): boolean => {
 export class KnowledgeDB {
   private db: Database.Database;
   private dbFile: string;
+  /**
+   * План 46 S2: namespace процесса, создавшего соединение ("" — «без
+   * проекта»). Используется ТОЛЬКО при создании новых сущностей — префикс
+   * ID (tools/digest) и скоп слотов; чтение и поиск не фильтруются.
+   */
+  readonly projectKey: string;
   private _txDepth = 0;
   private _hasStatusColumn: boolean | undefined;
   /** F5: inserts since the last automatic timeline prune. */
@@ -249,8 +255,9 @@ export class KnowledgeDB {
 
   constructor(
     dbPath: string,
-    opts: { autoMigrate?: boolean; readonly?: boolean } = {}
+    opts: { autoMigrate?: boolean; readonly?: boolean; projectKey?: string } = {}
   ) {
+    this.projectKey = opts.projectKey ?? "";
     // План 11: фикстуры открываются только readonly — запись в эталонные
     // файлы невозможна на уровне соединения, а не дисциплины. Страж
     // окружения (MEGAMEMORY_FIXTURES_DIR от vitest setupFile) ловит RW-путь

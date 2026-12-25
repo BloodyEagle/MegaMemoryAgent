@@ -1159,6 +1159,47 @@ and `megamemory.config.json`, without writing to SQLite).
 Therefore copy `fixtures/demo.db` before using it outside the guarded
 read-only paths.
 
+### Multiple projects in one shared database
+
+One `knowledge.db` can serve several projects at once (the "kaeru mode"): each
+MCP process points at the same `MEGAMEMORY_DB_PATH` and carries its own project
+key. The key becomes a **namespace prefix on new node ids** (`<key>:<slug>`) —
+two projects may both have an `auth-module`, and cross-project links are plain
+edges (`link`, `create_concept` with `evidence`/`edges`) that `provenance_trace`
+follows like any other edge. Data is **not filtered** by project: `understand`,
+search, `merge`, `sync` and `doctor` see the whole graph (no ACL yet — plan 46
+keeps isolation out until it is actually needed).
+
+```bash
+# One shared database file, one project key per MCP process:
+export MEGAMEMORY_DB_PATH=/path/to/shared/knowledge.db
+MEGAMEMORY_PROJECT=kaeru       megamemory project init kaeru
+MEGAMEMORY_PROJECT=megamemory  megamemory project init megamemory
+```
+
+- **Project key sources** (highest first): `MEGAMEMORY_PROJECT` env →
+  `project.key` in `<dbDir>/megamemory.config.json` → empty (no project, ids
+  unchanged — full backward compatibility). Keys are slugs `[a-z0-9-]`, 1–32.
+- **Slots** (`slot_set`/`slot_get`/`slot_list`, and the `list_roots` overview)
+  are scoped per project key; merging two databases with different keys keeps
+  both projects' slots.
+- **`project_info`** (MCP, read-only) reports this process's key, db/repo
+  paths, node counts per namespace, cross-project edge count, and the list of
+  project namespaces living in the database.
+- **Migrating existing databases into the shared one:** `project import` and
+  `project push` snapshot the source (`VACUUM INTO`, WAL included), rename all
+  unprefixed ids to `<key>:…` with edge/slot/support rewrites, and merge into
+  the shared database without ever replacing the shared file. Both are
+  idempotent; the source database is never modified. `project pull` copies the
+  project's namespace back out and leaves one small **pointer memo** per
+  cross-project bridge instead of copying the foreign graph.
+- **Portable paths:** artifact pins and `file_refs` inside a repository are
+  stored repo-relative, so a shared database moved between machines resolves
+  against each machine's own checkout (`doctor` reports and converts older
+  absolute pins).
+- **Aliases are not transferred** by import/push: a bare old id is ambiguous
+  across projects — reference the new `<key>:…` ids after a transfer.
+
 ---
 
 ## Environment
