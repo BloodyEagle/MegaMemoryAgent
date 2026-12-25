@@ -71,7 +71,9 @@ beforeEach(() => {
   for (const [key, value] of Object.entries({
     HOME: home, USERPROFILE: home, APPDATA: path.join(home, "AppData/Roaming"), LOCALAPPDATA: path.join(home, "AppData/Local"),
     XDG_CONFIG_HOME: path.join(home, ".config"), OPENCODE_CONFIG_DIR: path.join(home, ".config/opencode"),
-    CODEX_HOME: path.join(home, ".codex"), MEGAMEMORY_DB_PATH: path.join(root, "never-opened.db"),
+    CODEX_HOME: path.join(home, ".codex"), CLAUDE_CONFIG_DIR: path.join(home, ".claude"),
+    PI_CODING_AGENT_DIR: path.join(home, ".pi", "agent"), DSH_HOME: path.join(home, ".dsh"), BB_DATA_DIR: path.join(home, ".bb"),
+    MEGAMEMORY_DB_PATH: path.join(root, "never-opened.db"),
   })) vi.stubEnv(key, value);
   process.chdir(workspace);
   process.exitCode = 0;

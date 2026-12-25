@@ -180,6 +180,9 @@ megamemory install --target antigravity
 megamemory install --target codex
 megamemory install --target kilo
 megamemory install --target zcode
+megamemory install --target pi
+megamemory install --target dsh
+megamemory install --target bb
 ```
 
 **Первичная настройка семантики по умолчанию автоматическая.** Свежая база без
@@ -220,10 +223,13 @@ megamemory reembed
 |---|---|
 | OpenCode | запись `type: "local"`, где `command` — массив argv |
 | Claude Code | `mcpServers` с `type: "stdio"`, `command`, `args` |
-| Antigravity | workspace-запись в `mcp_config.json` с `command` и `args` |
+| Antigravity | запись в глобальном `~/.gemini/config/mcp_config.json` и в workspace `mcp_config.json`, обе с `command` и `args` |
 | Codex | TOML-таблица `[mcp_servers.megamemory]` |
 | Kilo | новый JSONC `mcp.megamemory` или legacy `mcpServers` (см. ниже) |
 | ZCode | `~/.zcode/cli/config.json` → `mcp.servers` с `type: "stdio"`, `command`, `args` (только глобально) |
+| Pi | `<agent-dir>/mcp.json` → `mcpServers` с `command`, `args` (`PI_CODING_AGENT_DIR` или `~/.pi/agent`) |
+| dsh | `$DSH_HOME/cordis.patch.yml` → managed `insert` строки `@deepseek-ai/dsh-mcp-client` (stdio, `serverName: megamemory`) |
+| bb | `<cwd>/.mcp.json` → `mcpServers` с `type: "stdio"`, `command`, `args` |
 
 Сервер разрешает `.megamemory/knowledge.db` относительно рабочей директории
 MCP-процесса; `--db PATH` / `--db=PATH` в argv сервера имеет приоритет над
@@ -231,6 +237,36 @@ MCP-процесса; `--db PATH` / `--db=PATH` в argv сервера имее�
 непустой `CODEX_HOME`, иначе в `~/.codex`, и скан свежести ниже читает тот же
 путь (с фолбэк-кандидатом `~/.codex/AGENTS.md`); OpenCode и Claude Code
 используют свои профильные пути, которые установщик показывает в выводе.
+
+**Установка Pi.** `megamemory install --target pi` пишет `<agent-dir>/mcp.json`
+(`mcpServers.megamemory` с `command`/`args`), `<agent-dir>/AGENTS.md` и
+`<agent-dir>/skills/megamemory/SKILL.md`, где `<agent-dir>` — непустой
+`$PI_CODING_AGENT_DIR`, иначе `~/.pi/agent`. Чужие серверы и опции сохраняются;
+в существующей записи megamemory обновляются только `command`/`args`. После
+установки выполните `/reload` в Pi или перезапустите её.
+
+**Установка dsh.** `megamemory install --target dsh` добавляет управляемый блок
+в `$DSH_HOME/cordis.patch.yml` (по умолчанию `~/.dsh`) со строкой `insert` для
+`@deepseek-ai/dsh-mcp-client` (`serverName: megamemory`, `transport: stdio`,
+`command`, `args`, `cwd: !!js process.cwd()`), а также `$DSH_HOME/AGENTS.md` и
+`$DSH_HOME/skills/megamemory/SKILL.md`. Блок ограничен маркерами
+`# >>> megamemory: dsh mcp` и `# <<< megamemory`; повторная установка заменяет
+только его, чужие записи патча сохраняются. Требуется рестарт профиля dsh.
+
+**Установка bb.** `megamemory install --target bb` пишет `.mcp.json` в текущей
+папке (`mcpServers.megamemory` с `type: "stdio"`, `command`, `args` — bb читает
+его на старте каждого треда), плюс `<dataDir>/AGENTS.md` и
+`<dataDir>/skills/megamemory/SKILL.md`, где `<dataDir>` — непустой
+`$BB_DATA_DIR`, иначе `~/.bb`.
+
+**Скиллы для Claude Code, Codex и Antigravity.** `install` дополнительно кладёт
+короткий `skills/megamemory/SKILL.md` в каталог скиллов клиента:
+`~/.claude/skills/megamemory/SKILL.md` для Claude Code,
+`~/.agents/skills/megamemory/SKILL.md` для Codex (актуальный user-scope) и
+`~/.gemini/config/skills/megamemory/SKILL.md` для Antigravity. Antigravity
+также получает глобальную запись `~/.gemini/config/mcp_config.json` и глобальные
+правила в `~/.gemini/AGENTS.md`; workspace-запись `./mcp_config.json` сохранена
+для обратной совместимости.
 
 **Универсальные MCP-инструкции.** При инициализации сервер также передаёт
 протокол с текущей версией длиной не более 400 символов: вызвать `understand`
@@ -255,7 +291,10 @@ ref), записать проверенный вывод через `create_conc
 глобальный `~/.config/kilo/AGENTS.md`, глобальный `~/.zcode/AGENTS.md`,
 `~/.agents/AGENTS.md` (дедуплицируется со своей симлинк-целью по реальному
 пути), затем файлы правил Kilo `.kilo/rules/megamemory.md` и
-`~/.config/kilo/rules/megamemory.md`.
+`~/.config/kilo/rules/megamemory.md`. Тот же скан покрывает новые цели:
+`$PI_CODING_AGENT_DIR/AGENTS.md` (или `~/.pi/agent/AGENTS.md`),
+`$DSH_HOME/AGENTS.md` (или `~/.dsh/AGENTS.md`), `~/.gemini/AGENTS.md`
+Antigravity и `~/.bb/AGENTS.md` (или `$BB_DATA_DIR/AGENTS.md`) bb.
 Ответ несёт `instructions_stale`, `instructions_version` и `server_version`;
 нет управляемого файла инструкций — `false / null`. Сигнал поднимается только
 когда найденный блок **старше** запущенного сервера (с 2.12.4): обновите пакет,

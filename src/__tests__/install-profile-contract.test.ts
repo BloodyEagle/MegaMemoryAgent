@@ -42,7 +42,11 @@ beforeEach(() => {
     LOCALAPPDATA: path.join(home, "AppData/Local"), XDG_CONFIG_HOME: path.join(home, ".config"),
     XDG_CACHE_HOME: path.join(home, ".cache"), XDG_DATA_HOME: path.join(home, ".local/share"),
     OPENCODE_CONFIG_DIR: opencode, CODEX_HOME: path.join(home, ".codex"),
-    CLAUDE_CONFIG_DIR: path.join(home, ".claude"), MEGAMEMORY_DB_PATH: path.join(root, "never-opened.db"),
+    CLAUDE_CONFIG_DIR: path.join(home, ".claude"),
+    PI_CODING_AGENT_DIR: path.join(home, ".pi/agent"),
+    DSH_HOME: path.join(home, ".dsh"),
+    BB_DATA_DIR: path.join(home, ".bb"),
+    MEGAMEMORY_DB_PATH: path.join(root, "never-opened.db"),
   })) vi.stubEnv(key, value);
   originalExitCode = process.exitCode;
   process.chdir(workspace);
@@ -179,20 +183,25 @@ describe("R02 atomic managed install publication", () => {
     return [
       { target: "opencode", name: "MCP server config", file: path.join(opencode, "opencode.json"), prior: json },
       { target: "claudecode", name: "MCP server config", file: path.join(home, ".claude.json"), prior: json },
-      { target: "antigravity", name: "MCP server config", file: path.join(workspace, "mcp_config.json"), prior: json },
+      { target: "antigravity", name: "MCP server config (workspace)", file: path.join(workspace, "mcp_config.json"), prior: json },
+      { target: "antigravity", name: "Global MCP server config", file: path.join(home, ".gemini/config/mcp_config.json"), prior: json },
       { target: "codex", name: "MCP server config", file: path.join(home, ".codex/config.toml"), prior: 'model = "keep"\n[mcp_servers.megamemory]\ncommand = "old"\nargs = ["old"]\nenv = { DB_PATH = "пользователь.db" }\n' },
       { target: "opencode", name: "Global AGENTS.md", file: path.join(opencode, "AGENTS.md"), prior: instructions },
       { target: "claudecode", name: "Global CLAUDE.md", file: path.join(home, ".claude/CLAUDE.md"), prior: instructions },
+      { target: "antigravity", name: "Global AGENTS.md", file: path.join(home, ".gemini/AGENTS.md"), prior: instructions },
       { target: "codex", name: "Global AGENTS.md", file: path.join(home, ".codex/AGENTS.md"), prior: instructions },
       { target: "opencode", name: "Skill tool plugin", file: path.join(opencode, "tool/megamemory.ts"), prior: "// " + managed },
       { target: "opencode", name: "Bootstrap command", file: path.join(opencode, "commands/bootstrap-memory.md"), prior: "<!-- " + managed },
       { target: "opencode", name: "Save memory command", file: path.join(opencode, "commands/save-memory.md"), prior: "<!-- " + managed },
+      { target: "claudecode", name: "Skill", file: path.join(home, ".claude/skills/megamemory/SKILL.md"), prior: "<!-- " + managed },
       { target: "claudecode", name: "Bootstrap command", file: path.join(home, ".claude/commands/bootstrap-memory.md"), prior: "<!-- " + managed },
       { target: "claudecode", name: "Save memory command", file: path.join(home, ".claude/commands/save-memory.md"), prior: "<!-- " + managed },
+      { target: "antigravity", name: "Skill", file: path.join(home, ".gemini/config/skills/megamemory/SKILL.md"), prior: "<!-- " + managed },
+      { target: "codex", name: "Skill", file: path.join(home, ".agents/skills/megamemory/SKILL.md"), prior: "<!-- " + managed },
     ];
   }
 
-  it.each(Array.from({ length: 12 }, (_, i) => [i]))("rename failure preserves original bytes and reports failed managed destination #%s", async (index) => {
+  it.each(Array.from({ length: 17 }, (_, i) => [i]))("rename failure preserves original bytes and reports failed managed destination #%s", async (index) => {
     const item = destinations()[index];
     fs.mkdirSync(path.dirname(item.file), { recursive: true });
     const before = Buffer.from(item.prior, "utf8");
@@ -417,6 +426,10 @@ async function localPackage() {
   fs.writeFileSync(entry, "// Not executed: only a configured server path.\n", "utf8");
   fs.mkdirSync(path.join(packageRoot, "src"), { recursive: true });
   fs.writeFileSync(path.join(packageRoot, "package.json"), JSON.stringify({ version: "2.4.0" }), "utf8");
+  // A real package copy ships skills/ (see package.json "files"); without it
+  // the Skill destination fails and the whole install reports ok=false.
+  fs.mkdirSync(path.join(packageRoot, "skills/megamemory"), { recursive: true });
+  fs.copyFileSync(path.join(project, "skills/megamemory/SKILL.md"), path.join(packageRoot, "skills/megamemory/SKILL.md"));
   boundary.installFile = path.join(packageRoot, "src/install.ts");
   return entry;
 }
@@ -476,10 +489,11 @@ describe("F-05 structured install process and failure contract", () => {
     const result = await install("codex");
     expect(result.ok).toBe(false);
     expect(result.failed).toEqual([expect.objectContaining({ target: "codex", name: "MCP server config" })]);
-    expect(result.skipped).toHaveLength(1);
+    expect(result.skipped).toHaveLength(2);
     expect(fs.readFileSync(configPath, "utf8")).toBe(prior);
     expect(fs.readdirSync(path.dirname(configPath))).toEqual(["config.toml"]);
     expect(fs.existsSync(path.join(home, ".codex/AGENTS.md"))).toBe(false);
+    expect(fs.existsSync(path.join(home, ".agents/skills/megamemory/SKILL.md"))).toBe(false);
     expect(boundary.execSync).not.toHaveBeenCalled();
   });
 

@@ -11,14 +11,18 @@ import {
 } from "../instructions.js";
 import {
   agentsCanonical,
+  antigravityGlobalAgents,
+  bbAgents,
   claudeAgents,
   codexAgents,
   codexAgentsCandidates,
   codexAgentsTarget,
   codexHome,
+  dshAgents,
   kiloAgents,
   kiloRules,
   opencodeAgents,
+  piAgents,
   projectAgents,
   projectClaude,
   zcodeAgents,
@@ -258,13 +262,14 @@ function targetRulePaths(): Record<InstallTarget, string[]> {
     codex: [codexAgentsTarget(), codexAgents()],
     kilo: [kiloAgents(true), kiloRules(false, "jsonc"), kiloRules(true, "jsonc")],
     zcode: [zcodeAgents(true)],
-    antigravity: [], // инструкций не пишет (только mcp_config.json)
+    antigravity: [antigravityGlobalAgents()],
+    pi: [piAgents()],
+    dsh: [dshAgents()],
+    bb: [bbAgents()],
   };
 }
 
-const TARGET_RULE_PATH_EXCEPTIONS: Partial<Record<InstallTarget, string>> = {
-  antigravity: "инструкций не пишет — путь правил у цели отсутствует",
-};
+const TARGET_RULE_PATH_EXCEPTIONS: Partial<Record<InstallTarget, string>> = {};
 
 describe("instructionsCandidates (план 29)", () => {
   it("перечисляет проектные файлы, канонический .agents и пути правил всех пишущих целей", () => {
@@ -277,7 +282,7 @@ describe("instructionsCandidates (план 29)", () => {
     }
   });
 
-  it("antigravity в кандидатах нет — он инструкций не пишет", () => {
+  it("antigravity mcp_config.json в кандидатах нет — только файлы правил", () => {
     for (const candidate of instructionsCandidates()) {
       expect(candidate.endsWith("mcp_config.json")).toBe(false);
     }

@@ -16,7 +16,7 @@ const packageVersion = (JSON.parse(fs.readFileSync(path.join(projectRoot, "packa
 const realHomes = [...new Set([os.homedir(), process.env.HOME, process.env.USERPROFILE].filter((value): value is string => Boolean(value)))];
 const realConfigPaths = realHomes.flatMap((home) => [
   ".config/kilo", ".kilocode/mcp_settings.json", ".kilocode/cli", ".kilocode/settings", ".kilocode/rules",
-  ".claude.json", ".claude/CLAUDE.md", ".claude/commands", ".codex/config.toml", ".codex/AGENTS.md",
+  ".claude.json", ".claude/CLAUDE.md", ".claude/commands", ".claude/skills/megamemory", ".codex/config.toml", ".codex/AGENTS.md",
   ".config/opencode/opencode.json", ".config/opencode/AGENTS.md", ".config/opencode/tool", ".config/opencode/commands", ".agents/AGENTS.md", ".agents/skills/megamemory",
 ].map((relative) => path.join(home, relative)));
 for (const base of [process.env.APPDATA, process.env.LOCALAPPDATA].filter((value): value is string => Boolean(value))) {
@@ -61,6 +61,7 @@ beforeEach(() => {
     HOME: home, USERPROFILE: home, APPDATA: path.join(home, "AppData/Roaming"), LOCALAPPDATA: path.join(home, "AppData/Local"),
     XDG_CONFIG_HOME: path.join(home, ".config"), XDG_CACHE_HOME: path.join(home, ".cache"), XDG_DATA_HOME: path.join(home, ".local/share"), XDG_STATE_HOME: path.join(home, ".local/state"),
     OPENCODE_CONFIG_DIR: path.join(home, ".config/opencode"), CODEX_HOME: path.join(home, ".codex"), CLAUDE_CONFIG_DIR: path.join(home, ".claude"),
+    PI_CODING_AGENT_DIR: path.join(home, ".pi", "agent"), DSH_HOME: path.join(home, ".dsh"), BB_DATA_DIR: path.join(home, ".bb"),
     KILO_CONFIG_DIR: path.join(home, ".config/kilo"), KILOCODE_HOME: path.join(home, ".kilocode"), MEGAMEMORY_DB_PATH: path.join(root, "never-opened.db"),
   })) vi.stubEnv(key, value);
   process.chdir(workspace);

@@ -22,3 +22,9 @@ kilo.json
 *.db-wal
 tmp-upstream-acc/
 plans/
+# >>> megamemory:sync (managed block — не править вручную)
+# megamemory:origin=append
+!.megamemory/
+.megamemory/*
+!.megamemory/shared.db
+# <<< megamemory:sync

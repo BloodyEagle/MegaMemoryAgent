@@ -12,17 +12,31 @@ import { INSTRUCTIONS_STAMP_MARKER, instructionsStamp } from "./instructions.js"
 // разъезжаться при добавлении новой цели.
 import {
   agentsCanonical,
+  antigravityGlobalAgents,
+  antigravityGlobalMcpConfig,
+  antigravitySkill,
+  bbAgents,
+  bbMcpConfig,
+  bbSkill,
   claudeAgents,
   claudeDir,
+  claudeSkill,
   codexAgents,
   codexAgentsTarget,
   codexHome,
+  codexSkill,
+  dshAgents,
+  dshMcpPatch,
+  dshSkill,
   homeDir,
   kiloAgents,
   kiloConfigDir,
   kiloRules,
   opencodeAgents,
   opencodeConfigDir,
+  piAgents,
+  piMcpConfig,
+  piSkill,
   zcodeAgents,
   zcodeDir,
 } from "./install-paths.js";
@@ -30,7 +44,16 @@ import {
 // very same constant, so the printed text cannot drift from the written one.
 import { AGENTS_MD_END, AGENTS_MD_SNIPPET, buildWorkflowText } from "./guide.js";
 
-export type InstallTarget = "opencode" | "claudecode" | "antigravity" | "codex" | "kilo" | "zcode";
+export type InstallTarget =
+  | "opencode"
+  | "claudecode"
+  | "antigravity"
+  | "codex"
+  | "kilo"
+  | "zcode"
+  | "pi"
+  | "dsh"
+  | "bb";
 
 interface InstallOptions {
   dryRun: boolean;
@@ -111,6 +134,32 @@ const ZCODE_HOOK_CONTEXT = "MegaMemory: перед задачей вызови m
 const ZCODE_HOOK_MARKER = "megamemory-user-prompt-hook";
 
 const ANTIGRAVITY_CONFIG_PATH = path.join(process.cwd(), "mcp_config.json");
+const ANTIGRAVITY_GLOBAL_CONFIG_PATH = antigravityGlobalMcpConfig();
+const ANTIGRAVITY_GLOBAL_AGENTS_PATH = antigravityGlobalAgents();
+const ANTIGRAVITY_SKILL_PATH = antigravitySkill();
+const CLAUDE_SKILL_PATH = claudeSkill();
+const CODEX_SKILL_PATH = codexSkill();
+
+// Pi: каталог агента ($PI_CODING_AGENT_DIR или ~/.pi/agent).
+const PI_MCP_CONFIG_PATH = piMcpConfig();
+const PI_AGENTS_MD_PATH = piAgents();
+const PI_SKILL_PATH = piSkill();
+
+// dsh (DeepSeek Harness): $DSH_HOME или ~/.dsh; MCP подключается managed-блоком
+// в домашнем cordis.patch.yml (единый слой для всех профилей).
+const DSH_PATCH_PATH = dshMcpPatch();
+const DSH_AGENTS_MD_PATH = dshAgents();
+const DSH_SKILL_PATH = dshSkill();
+
+// bb (getbb.app): <dataDir>/AGENTS.md и скиллы, MCP — .mcp.json в папке треда.
+const BB_MCP_CONFIG_PATH = bbMcpConfig();
+const BB_AGENTS_MD_PATH = bbAgents();
+const BB_SKILL_PATH = bbSkill();
+
+// Маркеры managed-блока dsh в cordis.patch.yml: повторная установка заменяет
+// блок между ними, чужие записи пользователя остаются нетронутыми.
+const DSH_PATCH_START = "# >>> megamemory: dsh mcp";
+const DSH_PATCH_END = "# <<< megamemory";
 
 // B-10 (аудит 2026-11-12): постоянный профиль Codex — активный CODEX_HOME,
 // если переменная задана непустым (после trim) значением; значение
@@ -565,6 +614,114 @@ async function setupAntigravityConfig(runtime: CommandRuntime): Promise<void> {
       ? `Updated megamemory MCP in ${pc.dim(ANTIGRAVITY_CONFIG_PATH)}`
       : `Added megamemory MCP to ${pc.dim(ANTIGRAVITY_CONFIG_PATH)}`
   );
+  info(`Command: ${pc.cyan(JSON.stringify([runtime.stdioCommand, ...runtime.stdioArgs]))}`);
+}
+
+/**
+ * Общий писатель MCP-записи в JSON с ключом mcpServers: сохраняет чужие
+ * серверы и опции существующей записи megamemory, обновляет только
+ * command/args (и type: "stdio" при withType). Используется целями pi, bb и
+ * глобальным конфигом Antigravity.
+ */
+function setupMcpServersJson(
+  filePath: string,
+  runtime: CommandRuntime,
+  withType: boolean
+): void {
+  const config = readJsonConfigForMerge(filePath, "mcpServers");
+
+  const mcpServers = isObject(config["mcpServers"]) ? config["mcpServers"] : {};
+  const existed = "megamemory" in mcpServers;
+
+  mcpServers["megamemory"] = {
+    ...managedServerOptions(mcpServers, filePath),
+    ...(withType ? { type: "stdio" } : {}),
+    command: runtime.stdioCommand,
+    args: runtime.stdioArgs,
+  };
+  config["mcpServers"] = mcpServers;
+
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  writeFileSyncAtomic(filePath, JSON.stringify(config, null, 2) + "\n");
+
+  success(
+    existed
+      ? `Updated megamemory MCP in ${pc.dim(filePath)}`
+      : `Added megamemory MCP to ${pc.dim(filePath)}`
+  );
+  info(`Command: ${pc.cyan(JSON.stringify([runtime.stdioCommand, ...runtime.stdioArgs]))}`);
+}
+
+function setupPiConfig(runtime: CommandRuntime): void {
+  setupMcpServersJson(PI_MCP_CONFIG_PATH, runtime, false);
+}
+
+function setupAntigravityGlobalConfig(runtime: CommandRuntime): void {
+  setupMcpServersJson(ANTIGRAVITY_GLOBAL_CONFIG_PATH, runtime, false);
+}
+
+function setupBbConfig(runtime: CommandRuntime): void {
+  setupMcpServersJson(BB_MCP_CONFIG_PATH, runtime, true);
+}
+
+/**
+ * dsh (DeepSeek Harness): MCP-сервер подключается managed-блоком в
+ * домашнем cordis.patch.yml — едином слое для всех профилей. Блок вставляет
+ * строку @deepseek-ai/dsh-mcp-client (stdio, serverName megamemory); чужие
+ * записи файла остаются нетронутыми, повторная установка заменяет только наш
+ * блок. Пути/аргументы экранируются JSON.stringify (валидные YAML double-quoted
+ * строки); cwd — выражение !!js process.cwd() по примеру из документации dsh.
+ */
+function dshPatchBlock(runtime: CommandRuntime): string {
+  const lines = [
+    DSH_PATCH_START,
+    "- insert:",
+    "    - id: megamemory",
+    "      name: '@deepseek-ai/dsh-mcp-client'",
+    "      config:",
+    "        serverName: megamemory",
+    "        transport: stdio",
+    `        command: ${JSON.stringify(runtime.stdioCommand)}`,
+    `        args: ${JSON.stringify(runtime.stdioArgs)}`,
+    "        env: {}",
+    "        cwd: !!js process.cwd()",
+    DSH_PATCH_END,
+  ];
+  return `${lines.join("\n")}\n`;
+}
+
+function setupDshMcpPatch(runtime: CommandRuntime): void {
+  const block = dshPatchBlock(runtime);
+  if (!fs.existsSync(DSH_PATCH_PATH)) {
+    fs.mkdirSync(path.dirname(DSH_PATCH_PATH), { recursive: true });
+    writeFileSyncAtomic(DSH_PATCH_PATH, block);
+    success(`Created megamemory MCP block in ${pc.dim(DSH_PATCH_PATH)}`);
+    return;
+  }
+
+  const existing = fs.readFileSync(DSH_PATCH_PATH, "utf8");
+  const start = existing.indexOf(DSH_PATCH_START);
+  if (start !== -1) {
+    const endIdx = existing.indexOf(DSH_PATCH_END, start);
+    if (endIdx === -1) {
+      throw formatConfigReadError(DSH_PATCH_PATH, "unclosed megamemory managed block");
+    }
+    const after = endIdx + DSH_PATCH_END.length;
+    const rest = existing.slice(after).replace(/^\r?\n/, "");
+    const updated = existing.slice(0, start) + block + rest;
+    if (updated === existing) {
+      skip(`megamemory MCP block already up to date in ${pc.dim(DSH_PATCH_PATH)}`);
+      return;
+    }
+    writeFileSyncAtomic(DSH_PATCH_PATH, updated);
+    success(`Updated megamemory MCP block in ${pc.dim(DSH_PATCH_PATH)}`);
+    return;
+  }
+
+  const trimmed = existing.replace(/\s*$/, "");
+  const updated = trimmed.length > 0 ? `${trimmed}\n\n${block}` : block;
+  writeFileSyncAtomic(DSH_PATCH_PATH, updated);
+  success(`Appended megamemory MCP block to ${pc.dim(DSH_PATCH_PATH)}`);
   info(`Command: ${pc.cyan(JSON.stringify([runtime.stdioCommand, ...runtime.stdioArgs]))}`);
 }
 
@@ -1048,15 +1205,24 @@ function setupZcodeRules(options: InstallOptions): void {
   }
 }
 
-function setupZcodeSkill(dryRun: boolean): void {
+/**
+ * Ставит короткий скилл megamemory из пакета в произвольный путь. Общий для
+ * ZCode и всех новых целей: исходник один (skills/megamemory/SKILL.md),
+ * немаркированный чужой файл не перезаписывается, запись атомарная.
+ */
+function setupSkillFile(destPath: string, dryRun = false): void {
   const source = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "skills", "megamemory", "SKILL.md");
   const skill = fs.readFileSync(source, "utf8");
-  const existing = fs.existsSync(ZCODE_SKILL_PATH) ? fs.readFileSync(ZCODE_SKILL_PATH, "utf8") : undefined;
+  const existing = fs.existsSync(destPath) ? fs.readFileSync(destPath, "utf8") : undefined;
   if (existing !== undefined && existing !== skill && !isManagedInstallFile(existing)) {
-    warn(`Existing skill at ${pc.dim(ZCODE_SKILL_PATH)} is not marked as MegaMemory-managed. Left it untouched.`);
+    warn(`Existing skill at ${pc.dim(destPath)} is not marked as MegaMemory-managed. Left it untouched.`);
     return;
   }
-  writeKiloFile(ZCODE_SKILL_PATH, skill, dryRun);
+  writeKiloFile(destPath, skill, dryRun);
+}
+
+function setupZcodeSkill(dryRun: boolean): void {
+  setupSkillFile(ZCODE_SKILL_PATH, dryRun);
 }
 
 function zcodeHookScript(): string {
@@ -1189,10 +1355,11 @@ function createTargetConfigs(runtime: CommandRuntime, options: InstallOptions): 
     },
     claudecode: {
       label: "Claude Code",
-      description: "MCP server, CLAUDE.md, commands",
+      description: "MCP server, CLAUDE.md, skill, commands",
       steps: [
         { name: "MCP server config", critical: true, run: () => setupClaudeConfig(runtime) },
         { name: "Global CLAUDE.md", run: () => setupInstructionFile(claudeAgents()) },
+        { name: "Skill", run: () => setupSkillFile(CLAUDE_SKILL_PATH) },
         {
           name: "Bootstrap command",
           run: () => setupCommand(CLAUDE_COMMANDS_DIR, "bootstrap-memory.md", "bootstrap command"),
@@ -1205,9 +1372,12 @@ function createTargetConfigs(runtime: CommandRuntime, options: InstallOptions): 
     },
     antigravity: {
       label: "Antigravity",
-      description: "MCP server config (workspace-level)",
+      description: "MCP server configs (workspace + global), AGENTS.md, skill",
       steps: [
-        { name: "MCP server config", critical: true, run: () => setupAntigravityConfig(runtime) },
+        { name: "MCP server config (workspace)", critical: true, run: () => setupAntigravityConfig(runtime) },
+        { name: "Global MCP server config", critical: true, run: () => setupAntigravityGlobalConfig(runtime) },
+        { name: "Global AGENTS.md", run: () => setupInstructionFile(ANTIGRAVITY_GLOBAL_AGENTS_PATH) },
+        { name: "Skill", run: () => setupSkillFile(ANTIGRAVITY_SKILL_PATH) },
       ],
     },
     kilo: {
@@ -1219,10 +1389,11 @@ function createTargetConfigs(runtime: CommandRuntime, options: InstallOptions): 
     },
     codex: {
       label: "Codex",
-      description: "MCP server, AGENTS.md",
+      description: "MCP server, AGENTS.md, skill",
       steps: [
         { name: "MCP server config", critical: true, run: () => setupCodexConfig(runtime) },
         { name: "Global AGENTS.md", run: () => setupInstructionFile(CODEX_AGENTS_MD_PATH) },
+        { name: "Skill", run: () => setupSkillFile(CODEX_SKILL_PATH) },
       ],
     },
     zcode: {
@@ -1235,10 +1406,37 @@ function createTargetConfigs(runtime: CommandRuntime, options: InstallOptions): 
         { name: "Skill", run: () => setupZcodeSkill(options.dryRun) },
       ],
     },
+    pi: {
+      label: "Pi",
+      description: "MCP server, AGENTS.md, skill",
+      steps: [
+        { name: "MCP server config", critical: true, run: () => setupPiConfig(runtime) },
+        { name: "Global AGENTS.md", run: () => setupInstructionFile(PI_AGENTS_MD_PATH) },
+        { name: "Skill", run: () => setupSkillFile(PI_SKILL_PATH) },
+      ],
+    },
+    dsh: {
+      label: "dsh",
+      description: "MCP server (cordis.patch.yml), AGENTS.md, skill",
+      steps: [
+        { name: "MCP server config (cordis.patch.yml)", critical: true, run: () => setupDshMcpPatch(runtime) },
+        { name: "Global AGENTS.md", run: () => setupInstructionFile(DSH_AGENTS_MD_PATH) },
+        { name: "Skill", run: () => setupSkillFile(DSH_SKILL_PATH) },
+      ],
+    },
+    bb: {
+      label: "bb",
+      description: "MCP server (.mcp.json), AGENTS.md, skill",
+      steps: [
+        { name: "MCP server config", critical: true, run: () => setupBbConfig(runtime) },
+        { name: "Global AGENTS.md", run: () => setupInstructionFile(BB_AGENTS_MD_PATH) },
+        { name: "Skill", run: () => setupSkillFile(BB_SKILL_PATH) },
+      ],
+    },
   };
 }
 
-export const VALID_TARGETS: InstallTarget[] = ["opencode", "claudecode", "antigravity", "codex", "kilo", "zcode"];
+export const VALID_TARGETS: InstallTarget[] = ["opencode", "claudecode", "antigravity", "codex", "kilo", "zcode", "pi", "dsh", "bb"];
 
 function parseTargets(args: string[]): InstallTarget[] {
   const selected = new Set<InstallTarget>();
@@ -1292,12 +1490,12 @@ async function chooseTargetsInteractively(): Promise<InstallTarget[]> {
     {
       label: "Claude Code",
       value: "claudecode",
-      description: "MCP server, CLAUDE.md, commands",
+      description: "MCP server, CLAUDE.md, skill, commands",
     },
     {
       label: "Antigravity",
       value: "antigravity",
-      description: "MCP server config (workspace-level)",
+      description: "MCP server configs (workspace + global), AGENTS.md, skill",
     },
     {
       label: "Kilo",
@@ -1307,12 +1505,27 @@ async function chooseTargetsInteractively(): Promise<InstallTarget[]> {
     {
       label: "Codex",
       value: "codex" as InstallTarget,
-      description: "MCP server, AGENTS.md",
+      description: "MCP server, AGENTS.md, skill",
     },
     {
       label: "ZCode",
       value: "zcode" as InstallTarget,
       description: "MCP server, prompt hook, workflow rules, skill",
+    },
+    {
+      label: "Pi",
+      value: "pi" as InstallTarget,
+      description: "MCP server, AGENTS.md, skill",
+    },
+    {
+      label: "dsh (DeepSeek Harness)",
+      value: "dsh" as InstallTarget,
+      description: "MCP server (cordis.patch.yml), AGENTS.md, skill",
+    },
+    {
+      label: "bb (getbb.app)",
+      value: "bb" as InstallTarget,
+      description: "MCP server (.mcp.json), AGENTS.md, skill",
     },
   ]);
 
@@ -1466,6 +1679,26 @@ export async function runInstall(args: string[]): Promise<InstallOutcome> {
     if (targets.includes("zcode")) {
       console.log(
         pc.dim(`  Restart ZCode so it reloads ${pc.cyan(ZCODE_CONFIG_PATH)}.`)
+      );
+    }
+    if (targets.includes("pi")) {
+      console.log(
+        pc.dim(`  Reload Pi (${pc.cyan("/reload")}) or restart it so it picks up ${pc.cyan(PI_MCP_CONFIG_PATH)} and the skill.`)
+      );
+    }
+    if (targets.includes("dsh")) {
+      console.log(
+        pc.dim(`  Restart dsh profile so it reloads ${pc.cyan(DSH_PATCH_PATH)}.`)
+      );
+    }
+    if (targets.includes("bb")) {
+      console.log(
+        pc.dim(`  Reload or restart bb so it picks up ${pc.cyan(BB_AGENTS_MD_PATH)} and the skill; MCP servers in ${pc.cyan(BB_MCP_CONFIG_PATH)} are read at thread start.`)
+      );
+    }
+    if (targets.includes("antigravity")) {
+      console.log(
+        pc.dim(`  Reload or restart Antigravity so it picks up the MCP config, rules and skill.`)
       );
     }
   } else {
