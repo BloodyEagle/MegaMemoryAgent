@@ -1,5 +1,36 @@
 # Changelog
 
+## 2.18.1 (2026-12-25)
+
+### Added
+
+- Install targets `pi`, `dsh`, and `bb`:
+  - `pi` writes `<agent-dir>/mcp.json` (`mcpServers.megamemory`, command/args),
+    `AGENTS.md`, and `skills/megamemory/SKILL.md`; the agent directory comes
+    from a non-empty `PI_CODING_AGENT_DIR`, else `~/.pi/agent`.
+  - `dsh` inserts a managed block (`# >>> megamemory: dsh mcp` /
+    `# <<< megamemory`) into `$DSH_HOME/cordis.patch.yml` that appends
+    `@deepseek-ai/dsh-mcp-client` (serverName `megamemory`, stdio transport,
+    command/args via JSON.stringify, `cwd: !!js process.cwd()`), plus
+    `$DSH_HOME/AGENTS.md` and the skill.
+  - `bb` writes `.mcp.json` in the current directory (`mcpServers` with
+    `type: stdio`), plus `<BB_DATA_DIR or ~/.bb>/AGENTS.md` and the skill.
+- Skill parity for existing targets: `claudecode` additionally installs the
+  skill at `~/.claude/skills/megamemory/SKILL.md`; `codex` at
+  `~/.agents/skills/megamemory/SKILL.md` (the current user-scope location per
+  Codex sources; `$CODEX_HOME/skills` is deprecated); `antigravity` gains
+  global `~/.gemini/config/mcp_config.json`, global `~/.gemini/AGENTS.md`, and
+  `~/.gemini/config/skills/megamemory/SKILL.md` (the workspace
+  `./mcp_config.json` stays the first critical step).
+- Shared `setupSkillFile` / `setupMcpServersJson` writers back all JSON-based
+  targets: foreign servers and user options are preserved, only megamemory's
+  command/args are refreshed.
+- `instructionsCandidates` covers the new targets, so instructions-freshness
+  detection works for pi/dsh/bb and the antigravity/bb layouts.
+- No UserPromptSubmit hooks for the new targets yet: Pi has no config-hook
+  mechanism (extensions only), and the hook schemas of the other targets need
+  live acceptance first.
+
 ## 2.18.0 (2026-12-25)
 
 ### Added
