@@ -1257,21 +1257,24 @@ Without a command (`node dist/index.js`, the way every host registers it),
 MegaMemory starts a lightweight **stdio supervisor** that owns the connection
 to the host and spawns the actual server as a child process. The server
 stops after 10 minutes without requests (`MEGAMEMORY_SERVER_IDLE_MS`) and
-restarts on the next request of the same session; the host connection is
-never closed. The first request after idleness pays the restart (roughly
-0.5–2 s), while the memory and the database handle are released during
-idleness.
+restarts on the next request of the same session; the idle stop and a server
+crash leave the host connection open. The first request after idleness pays
+the restart (roughly 0.5–2 s), while the memory and the database handle are
+released during idleness.
 
 - **Supervisor enabled by default** for every host; `MEGAMEMORY_SUPERVISOR=0`
   is the exact opt-out that runs the server directly, as before.
 - **Idle stop:** no requests in flight and `MEGAMEMORY_SERVER_IDLE_MS`
-  milliseconds without traffic (default `600000`, `0` never stops). While the
-  server is stopped, `ping` is answered by the supervisor itself.
+  milliseconds without traffic (default `600000`, `0` never stops). `ping` is
+  always answered by the supervisor itself: it neither keeps the server
+  running nor wakes it.
 - **Restart on demand:** the first request wakes the server, replays the
   recorded `initialize` and `notifications/initialized`, then forwards the
   queued request. If the package was updated while the session slept, the
-  version change closes the session so the host reconnects with a fresh tool
-  list.
+  version change closes the session with exit code 1, so the client never
+  talks to a server it did not initialize; the host reports the disconnect
+  and the next session starts with the new tool list. Reconnecting the same
+  session is up to the host and is not guaranteed.
 - **Server crash:** requests in flight receive a JSON-RPC `-32603` error
   (`server exited unexpectedly`); the next request starts a new server.
 - **Client closed the pipe:** the server exits when the host closes stdin or
@@ -1280,8 +1283,9 @@ idleness.
 - **Two hosts, one database:** each process judges only its own traffic;
   the other host's supervisor is neither stopped nor affected.
 - **Restart and logs:** the supervisor writes its own lines to stderr with a
-  `megamemory: supervisor:` prefix and the child server PID, so the host log
-  still shows which process is the server.
+  `megamemory: supervisor:` prefix; the start, idle-stop and restart lines
+  carry the server PID, so the host log still shows which process is the
+  server.
 
 ---
 

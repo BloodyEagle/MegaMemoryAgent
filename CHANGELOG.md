@@ -8,11 +8,11 @@
   a lightweight supervisor owns the host connection and runs the server as a
   child process; the server stops after `MEGAMEMORY_SERVER_IDLE_MS` (default
   `600000`, `0` never stops) without requests and restarts on the next
-  request, replaying the recorded handshake. `ping` is answered by the
-  supervisor while the server is stopped; a version change after a package
-  update closes the session so the host reconnects; a crashed server answers
-  in-flight requests with JSON-RPC `-32603`. Opt out with
-  `MEGAMEMORY_SUPERVISOR=0`.
+  request, replaying the recorded handshake. `ping` is always answered by
+  the supervisor; a version change after a package update closes the session
+  with exit code 1 (the next session starts with the new tool list); a
+  crashed server answers in-flight requests with JSON-RPC `-32603`. Opt out
+  with `MEGAMEMORY_SUPERVISOR=0`.
 - `MEGAMEMORY_SERVER_IDLE_MS` and `MEGAMEMORY_SUPERVISOR` environment
   variables (README environment table, `docs/FORK.md`).
 
