@@ -135,6 +135,8 @@ Runtime controls (complete for MegaMemory-owned `MEGAMEMORY_*` controls):
 | `MEGAMEMORY_SEARCH` | `hybrid` | `hybrid`, `fts`, or `vector` (vector degrades to FTS without a valid generation). |
 | `MEGAMEMORY_FTS_TOKENIZER` | unset | Exact `trigram` requests companion CJK FTS. |
 | `MEGAMEMORY_EMBED_IDLE_MS` | `300000` | Idle unload delay; `0` disables. |
+| `MEGAMEMORY_SERVER_IDLE_MS` | `600000` | Idle delay before the stdio supervisor stops the server process; `0` disables. |
+| `MEGAMEMORY_SUPERVISOR` | on | Exact `0` runs the MCP server directly without the supervisor. |
 | `MEGAMEMORY_EMBED_THREADS` | `1` | ONNX intra-op threads. |
 | `MEGAMEMORY_AUTO_DIGEST` | on | Exact `0` disables first auto-digest. |
 | `MEGAMEMORY_DEDUPE_THRESHOLD` | `0.92` | `(0,1]` duplicate cosine threshold; overrides adjacent config. |

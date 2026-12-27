@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Stdio supervisor for the MCP server: without a command (`node dist/index.js`)
+  a lightweight supervisor owns the host connection and runs the server as a
+  child process; the server stops after `MEGAMEMORY_SERVER_IDLE_MS` (default
+  `600000`, `0` never stops) without requests and restarts on the next
+  request, replaying the recorded handshake. `ping` is always answered by
+  the supervisor; a version change after a package update closes the session
+  with exit code 1 (the next session starts with the new tool list); a
+  crashed server answers in-flight requests with JSON-RPC `-32603`. Opt out
+  with `MEGAMEMORY_SUPERVISOR=0`.
+- `MEGAMEMORY_SERVER_IDLE_MS` and `MEGAMEMORY_SUPERVISOR` environment
+  variables (README environment table, `docs/FORK.md`).
+
+### Fixed
+
+- The MCP server exits when the client closes the stdio pipe (EOF, pipe
+  error): in-flight requests get up to 2 seconds, then the database is closed
+  and the process exits with code 0.
+- Startup retries opening the database while another process holds it: lock
+  errors retry with a growing delay for up to 30 seconds and log
+  `megamemory: database is busy, retrying startup`; other errors fail
+  immediately.
+
 ## 2.18.1 (2026-12-25)
 
 ### Added

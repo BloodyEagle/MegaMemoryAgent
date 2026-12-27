@@ -14,6 +14,9 @@ import { instructionsStatus } from "./instructions.js";
 import { commandIndex } from "./cli-flags.js";
 import { NODE_KINDS } from "./types.js";
 import { parseToolSurface } from "./tool-surface.js";
+import { attachOrphanExit, wrapTransportOnMessage } from "./server-lifecycle.js";
+import { startSupervisor } from "./mcp-supervisor.js";
+import { withLockRetry } from "./startup-retry.js";
 import type { ToolCallback } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { ZodRawShapeCompat } from "@modelcontextprotocol/sdk/server/zod-compat.js";
 
@@ -292,8 +295,15 @@ switch (cmd) {
       process.exit(1);
     }
     // No command → start MCP server (normal invocation by editor)
+    // План 47 B: по умолчанию — лёгкий супервизор, который останавливает
+    // простаивающий сервер и перезапускает его по обращению. Откат —
+    // MEGAMEMORY_SUPERVISOR=0; дочерний сервер узнаёт себя по
+    // MEGAMEMORY_SUPERVISED_CHILD=1 и стартует напрямую, без рекурсии.
     try {
-      await startMcpServer();
+      const direct =
+        process.env.MEGAMEMORY_SUPERVISED_CHILD === "1" ||
+        process.env.MEGAMEMORY_SUPERVISOR === "0";
+      await (direct ? startMcpServer() : startSupervisor());
     } catch (err) {
       const errorMsg = err instanceof Error ? err.message : String(err);
       console.error(`MEGAMEMORY_ERROR: ${errorMsg}`);
@@ -373,26 +383,51 @@ async function startMcpServer() {
   // id repair with aliases, FTS rebuild, name_norm, embed meta) and is
   // verified before serving. MEGAMEMORY_AUTO_MIGRATE=0 opts out — then
   // only the additive schema steps run and id repair stays manual.
+  // План 47 C: пока базу держит другой процесс (второй хост на том же
+  // проекте), открытие повторяется до 30 с; диагностики миграции
+  // печатаются один раз, после успешной попытки.
   try {
-    const opened = openStartupDatabase(DB_PATH, { projectKey: PROJECT_KEY });
+    let diagnostics: string[] = [];
+    const opened = await withLockRetry(async () => {
+      let current: import("./db.js").KnowledgeDB | null = null;
+      try {
+        const startup = openStartupDatabase(DB_PATH, { projectKey: PROJECT_KEY });
+        current = startup.db;
+        if (process.env.MEGAMEMORY_AUTO_MIGRATE === "0") {
+          const { ensureSchema, emptyReport } = await import("./migrate-schema.js");
+          ensureSchema(current, emptyReport());
+        } else {
+          const result = await autoMigrateIfNeeded(current, DB_PATH, { backupPath: startup.backupPath });
+          const lines: string[] = [];
+          const line = describeAutoMigration(result);
+          if (line) lines.push(line);
+          // 2.3.2 (plan 16): incomplete schema on a non-legacy db (the 2.3.1
+          // regression) is repaired on open — say so, in its own wording.
+          const repairLine = describeSchemaRepair(result);
+          if (repairLine) lines.push(repairLine);
+          if (result.report_file) {
+            lines.push(`migration report ${result.report_file}`);
+          }
+          for (const w of result.warnings) {
+            lines.push(w);
+          }
+          diagnostics = lines;
+        }
+        return startup;
+      } catch (err) {
+        // Соединение закрывается до броска: иначе нативный хендл держит
+        // файл и следующий повтор не откроет базу.
+        try {
+          current?.close();
+        } catch {
+          // уже закрыто
+        }
+        throw err;
+      }
+    }, { log: (line) => console.error(line) });
     db = opened.db;
-    if (process.env.MEGAMEMORY_AUTO_MIGRATE === "0") {
-      const { ensureSchema, emptyReport } = await import("./migrate-schema.js");
-      ensureSchema(db, emptyReport());
-    } else {
-      const result = await autoMigrateIfNeeded(db, DB_PATH, { backupPath: opened.backupPath });
-      const line = describeAutoMigration(result);
-      if (line) console.error(`megamemory: ${line}`);
-      // 2.3.2 (plan 16): incomplete schema on a non-legacy db (the 2.3.1
-      // regression) is repaired on open — say so, in its own wording.
-      const repairLine = describeSchemaRepair(result);
-      if (repairLine) console.error(`megamemory: ${repairLine}`);
-      if (result.report_file) {
-        console.error(`megamemory: migration report ${result.report_file}`);
-      }
-      for (const w of result.warnings) {
-        console.error(`megamemory: ${w}`);
-      }
+    for (const line of diagnostics) {
+      console.error(`megamemory: ${line}`);
     }
   } catch (err) {
     console.error(
@@ -423,6 +458,17 @@ async function startMcpServer() {
   process.on("SIGTERM", () => {
     shutdown();
     process.exit(0);
+  });
+
+  // План 47 A: клиент закрыл пайп или умер → сервер закрывает базу и выходит.
+  // Счётчик запросов в работе заполняется обёрткой onmessage после connect.
+  let inFlight = (): number => 0;
+  attachOrphanExit({
+    streams: { stdin: process.stdin, stdout: process.stdout },
+    inFlight: () => inFlight(),
+    shutdown,
+    exit: (code) => process.exit(code),
+    log: (line) => console.error(line),
   });
 
   const server = new McpServer({
@@ -1728,5 +1774,8 @@ async function startMcpServer() {
   // ---- Start ----
   const transport = new StdioServerTransport();
   await server.connect(transport);
+  inFlight = wrapTransportOnMessage(
+    transport as unknown as { onmessage?: (message: unknown, extra?: unknown) => unknown }
+  ).inFlight;
   console.error(`megamemory MCP server started (db: ${DB_PATH})`);
 }
