@@ -132,6 +132,8 @@ Runtime controls (полный список собственных `MEGAMEMORY_*
 | `MEGAMEMORY_SEARCH` | `hybrid` | `hybrid`, `fts` или `vector` (без валидного поколения vector понижается до FTS). |
 | `MEGAMEMORY_FTS_TOKENIZER` | не задана | Точное `trigram` запрашивает дополнительную CJK FTS. |
 | `MEGAMEMORY_EMBED_IDLE_MS` | `300000` | Задержка idle-unload; `0` отключает. |
+| `MEGAMEMORY_SERVER_IDLE_MS` | `600000` | Задержка простоя до остановки сервера stdio-супервизором; `0` отключает. |
+| `MEGAMEMORY_SUPERVISOR` | включён | Точное `0` запускает MCP-сервер напрямую, без супервизора. |
 | `MEGAMEMORY_EMBED_THREADS` | `1` | ONNX intra-op threads. |
 | `MEGAMEMORY_AUTO_DIGEST` | включено | Точное `0` отключает первый auto-digest. |
 | `MEGAMEMORY_DEDUPE_THRESHOLD` | `0.92` | `(0,1]` cosine threshold дублей; перебивает соседний config. |

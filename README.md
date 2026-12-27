@@ -131,7 +131,9 @@ envelope instead of silently trimming.
   23 are not supported dev runtimes).
 - The multilingual embedding model (**~120 MB**) downloads on first use and
   unloads after 5 minutes of idleness (`MEGAMEMORY_EMBED_IDLE_MS=0` disables
-  the unload). `MEGAMEMORY_SEARCH=fts` avoids loading it at all. For
+  the unload); the server process itself stops after 10 minutes of idleness
+  and restarts on the next request — see
+  [Server process lifecycle](#server-process-lifecycle). `MEGAMEMORY_SEARCH=fts` avoids loading it at all. For
   Russian-only projects a much smaller model (`cointegrated/rubert-tiny2`,
   312-dim) works after an ONNX conversion. With the shipped
   `@huggingface/transformers` runtime, the model cache defaults to the
@@ -1241,6 +1243,45 @@ MEGAMEMORY_PROJECT=megamemory  megamemory project init megamemory
   absolute pins).
 - **Aliases are not transferred** by import/push: a bare old id is ambiguous
   across projects — reference the new `<key>:…` ids after a transfer.
+- **Concurrent startup on a shared database:** while another process holds
+  the database (a second host on the same project), startup opening retries
+  with a growing delay for up to 30 seconds and logs
+  `megamemory: database is busy, retrying startup` to stderr. Only lock
+  errors retry; any other failure surfaces immediately.
+
+---
+
+### Server process lifecycle
+
+Without a command (`node dist/index.js`, the way every host registers it),
+MegaMemory starts a lightweight **stdio supervisor** that owns the connection
+to the host and spawns the actual server as a child process. The server
+stops after 10 minutes without requests (`MEGAMEMORY_SERVER_IDLE_MS`) and
+restarts on the next request of the same session; the host connection is
+never closed. The first request after idleness pays the restart (roughly
+0.5–2 s), while the memory and the database handle are released during
+idleness.
+
+- **Supervisor enabled by default** for every host; `MEGAMEMORY_SUPERVISOR=0`
+  is the exact opt-out that runs the server directly, as before.
+- **Idle stop:** no requests in flight and `MEGAMEMORY_SERVER_IDLE_MS`
+  milliseconds without traffic (default `600000`, `0` never stops). While the
+  server is stopped, `ping` is answered by the supervisor itself.
+- **Restart on demand:** the first request wakes the server, replays the
+  recorded `initialize` and `notifications/initialized`, then forwards the
+  queued request. If the package was updated while the session slept, the
+  version change closes the session so the host reconnects with a fresh tool
+  list.
+- **Server crash:** requests in flight receive a JSON-RPC `-32603` error
+  (`server exited unexpectedly`); the next request starts a new server.
+- **Client closed the pipe:** the server exits when the host closes stdin or
+  dies (EOF, pipe error); requests in flight get up to 2 seconds to finish,
+  then the database is closed and the process exits with code 0.
+- **Two hosts, one database:** each process judges only its own traffic;
+  the other host's supervisor is neither stopped nor affected.
+- **Restart and logs:** the supervisor writes its own lines to stderr with a
+  `megamemory: supervisor:` prefix and the child server PID, so the host log
+  still shows which process is the server.
 
 ---
 
@@ -1256,6 +1297,8 @@ Runtime controls read by MegaMemory itself:
 | `MEGAMEMORY_AUTO_REEMBED` | enabled | Exact value `0` disables automatic first-generation setup on node writes/MCP startup; manual `reembed` and an existing generation are unchanged. A partial index is caught up automatically; model mismatches are never repaired automatically, and after three failed attempts the automation pauses for the process. |
 | `MEGAMEMORY_FTS_TOKENIZER` | unset | Exact value `trigram` requests the companion CJK FTS table/triggers. |
 | `MEGAMEMORY_EMBED_IDLE_MS` | `300000` | Idle milliseconds before unloading the model; `0` disables unload. Read when the module starts. |
+| `MEGAMEMORY_SERVER_IDLE_MS` | `600000` | Idle milliseconds before the supervisor stops the server process (it restarts on the next request); `0` never stops it. Read at supervisor start. |
+| `MEGAMEMORY_SUPERVISOR` | on | Exact value `0` runs the MCP server directly without the stdio supervisor (the pre-supervisor behavior). |
 | `MEGAMEMORY_EMBED_THREADS` | `1` | ONNX intra-op thread count; inter-op remains 1. Read when the module starts. |
 | `MEGAMEMORY_AUTO_DIGEST` | on | Exact value `0` disables automatic first digest creation after the 5th eligible child. |
 | `MEGAMEMORY_DEDUPE_THRESHOLD` | `0.92` | Valid `(0,1]` cosine threshold for semantic duplicate refusal; overrides `dedupe.threshold` in the adjacent config. |
