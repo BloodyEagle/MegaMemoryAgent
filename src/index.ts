@@ -14,6 +14,7 @@ import { instructionsStatus } from "./instructions.js";
 import { commandIndex } from "./cli-flags.js";
 import { NODE_KINDS } from "./types.js";
 import { parseToolSurface } from "./tool-surface.js";
+import { attachOrphanExit, wrapTransportOnMessage } from "./server-lifecycle.js";
 import type { ToolCallback } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { ZodRawShapeCompat } from "@modelcontextprotocol/sdk/server/zod-compat.js";
 
@@ -423,6 +424,17 @@ async function startMcpServer() {
   process.on("SIGTERM", () => {
     shutdown();
     process.exit(0);
+  });
+
+  // План 47 A: клиент закрыл пайп или умер → сервер закрывает базу и выходит.
+  // Счётчик запросов в работе заполняется обёрткой onmessage после connect.
+  let inFlight = (): number => 0;
+  attachOrphanExit({
+    streams: { stdin: process.stdin, stdout: process.stdout },
+    inFlight: () => inFlight(),
+    shutdown,
+    exit: (code) => process.exit(code),
+    log: (line) => console.error(line),
   });
 
   const server = new McpServer({
@@ -1728,5 +1740,8 @@ async function startMcpServer() {
   // ---- Start ----
   const transport = new StdioServerTransport();
   await server.connect(transport);
+  inFlight = wrapTransportOnMessage(
+    transport as unknown as { onmessage?: (message: unknown, extra?: unknown) => unknown }
+  ).inFlight;
   console.error(`megamemory MCP server started (db: ${DB_PATH})`);
 }
