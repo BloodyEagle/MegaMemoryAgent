@@ -133,7 +133,8 @@ envelope instead of silently trimming.
   unloads after 5 minutes of idleness (`MEGAMEMORY_EMBED_IDLE_MS=0` disables
   the unload); the server process itself stops after 10 minutes of idleness
   and restarts on the next request — see
-  [Server process lifecycle](#server-process-lifecycle). `MEGAMEMORY_SEARCH=fts` avoids loading it at all. For
+  [Server process lifecycle](#server-process-lifecycle). `MEGAMEMORY_SEARCH=fts`
+  avoids loading it at all. For
   Russian-only projects a much smaller model (`cointegrated/rubert-tiny2`,
   312-dim) works after an ONNX conversion. With the shipped
   `@huggingface/transformers` runtime, the model cache defaults to the
