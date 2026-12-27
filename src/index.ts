@@ -15,6 +15,7 @@ import { commandIndex } from "./cli-flags.js";
 import { NODE_KINDS } from "./types.js";
 import { parseToolSurface } from "./tool-surface.js";
 import { attachOrphanExit, wrapTransportOnMessage } from "./server-lifecycle.js";
+import { startSupervisor } from "./mcp-supervisor.js";
 import type { ToolCallback } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { ZodRawShapeCompat } from "@modelcontextprotocol/sdk/server/zod-compat.js";
 
@@ -293,8 +294,15 @@ switch (cmd) {
       process.exit(1);
     }
     // No command → start MCP server (normal invocation by editor)
+    // План 47 B: по умолчанию — лёгкий супервизор, который останавливает
+    // простаивающий сервер и перезапускает его по обращению. Откат —
+    // MEGAMEMORY_SUPERVISOR=0; дочерний сервер узнаёт себя по
+    // MEGAMEMORY_SUPERVISED_CHILD=1 и стартует напрямую, без рекурсии.
     try {
-      await startMcpServer();
+      const direct =
+        process.env.MEGAMEMORY_SUPERVISED_CHILD === "1" ||
+        process.env.MEGAMEMORY_SUPERVISOR === "0";
+      await (direct ? startMcpServer() : startSupervisor());
     } catch (err) {
       const errorMsg = err instanceof Error ? err.message : String(err);
       console.error(`MEGAMEMORY_ERROR: ${errorMsg}`);
