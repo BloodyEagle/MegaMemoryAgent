@@ -14,6 +14,11 @@ import { normalizeName } from "./norm.js";
 import { looksLikeFileRefAnchor } from "./stub.js";
 import { parseJsonArrayOfStrings } from "./json-refs.js";
 import { validationClaimDigest, validationScopeDigest } from "./validation.js";
+import {
+  ReadonlyDbError,
+  fixtureWriteForbiddenMessage,
+  isUnderFixturesDir,
+} from "./storage/errors.js";
 
 /** Plan 4 (informed_by provenance slice, schema v7); v8 baselines, v11 revisions
  * + artifacts, v12 nodes.created_via (anchor vs agent-node). */
@@ -139,48 +144,17 @@ export class UpstreamSchemaError extends Error {
 }
 
 /**
- * План 11 (2.2.1): доступ к фикстурам. Фикстуры — эталонные файлы репозитория:
- * их байты защищает fixtures/sha256sums.txt, а RW-открытие мутирует их даже
- * без единого запроса (авто-миграция прячет запись в -wal, отложенный
- * GC-чекпоинт переносит её в main на выходе процесса). Ошибки делятся на три
- * кода: запрещённая RW-открытие фикстуры, устаревшая/слишком новая схема под
- * readonly — починить на месте нельзя, работай на копии.
+ * План 11 (2.2.1) + план 47 S2: класс ошибки и страж фикстур переехали в
+ * `src/storage/errors.ts` — их разделяет новый SQLite-драйвер, а обратный
+ * импорт из storage в db.ts дал бы цикл. Реэкспорт сохраняет контракт:
+ * существующие импортёры `ReadonlyDbError`/`isUnderFixturesDir` из `./db.js`
+ * продолжают работать.
  */
-export type ReadonlyDbErrorCode =
-  | "FIXTURE_WRITE_FORBIDDEN"
-  | "DB_MISSING_READONLY"
-  | "DB_CORRUPT_READONLY"
-  | "SCHEMA_TOO_OLD_READONLY"
-  | "SCHEMA_TOO_NEW_READONLY";
-
-export class ReadonlyDbError extends Error {
-  readonly code: ReadonlyDbErrorCode;
-  constructor(code: ReadonlyDbErrorCode, message: string) {
-    super(message);
-    this.name = "ReadonlyDbError";
-    this.code = code;
-  }
-}
-
-/**
- * Каталог фикстур задаёт окружение (vitest setupFile ставит его на fixtures/
- * репозитория; spawned dist-CLI наследует env). Не задан — стража нет:
- * продакшн и ручные команды (включая make-demo-db.cjs) работают как раньше.
- */
-function fixtureGuardDir(): string | null {
-  const raw = process.env.MEGAMEMORY_FIXTURES_DIR;
-  if (raw === undefined || raw.trim() === "") return null;
-  return path.resolve(raw);
-}
-
-/** План 11: путь лежит под каталогом фикстур (строгий префикс с сепаратором). */
-export function isUnderFixturesDir(dbPath: string): boolean {
-  const guardDir = fixtureGuardDir();
-  if (!guardDir) return false;
-  const abs = path.resolve(dbPath);
-  const rel = path.relative(guardDir, abs);
-  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
-}
+export {
+  ReadonlyDbError,
+  type ReadonlyDbErrorCode,
+  isUnderFixturesDir,
+} from "./storage/errors.js";
 
 export interface VectorGeneration {
   generation: number;
@@ -266,10 +240,7 @@ export class KnowledgeDB {
     if (!readonly && isUnderFixturesDir(dbPath)) {
       throw new ReadonlyDbError(
         "FIXTURE_WRITE_FORBIDDEN",
-        `Фикстуры только для чтения: "${path.resolve(dbPath)}" лежит в каталоге фикстур, ` +
-          `а это открытие дало бы соединению право записи (RW-открытие мутирует файл ` +
-          `даже без запросов — авто-миграция и отложенный чекпоинт). ` +
-          `Открой с { readonly: true } или работай на копии во временном каталоге.`
+        fixtureWriteForbiddenMessage(dbPath)
       );
     }
 
