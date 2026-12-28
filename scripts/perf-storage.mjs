@@ -46,10 +46,18 @@ function parseArgs(argv) {
   return args;
 }
 
-function percentile(sorted, fraction) {
-  if (sorted.length === 0) return 0;
+function percentile(sorted, fraction) {  if (sorted.length === 0) return 0;
   const index = Math.min(sorted.length - 1, Math.max(0, Math.ceil(fraction * sorted.length) - 1));
   return sorted[index];
+}
+
+/** Короткий SHA HEAD — чтобы отчёт сам говорил, на каком коде снят. */
+function gitHead() {
+  const result = spawnSync("git", ["rev-parse", "--short", "HEAD"], {
+    cwd: ROOT,
+    encoding: "utf8",
+  });
+  return result.status === 0 ? result.stdout.trim() : "unknown";
 }
 
 function summarize(samples) {
@@ -345,6 +353,7 @@ async function main() {
 
   const report = {
     generated_at: new Date().toISOString(),
+    git_head: gitHead(),
     node: process.version,
     platform: `${os.platform()} ${os.release()} ${os.arch()}`,
     cpu: os.cpus()[0]?.model ?? "unknown",
@@ -363,12 +372,15 @@ async function main() {
   const markdown = [
     `# Перф-базлайн хранилища (план 47 S1)`,
     ``,
-    `Эталон для инварианта I2: SQLite-режим после рефакторинга не должен быть`,
-    `медленнее. Снят ДО переноса доменной логики в \`src/storage/\` (волна W1).`,
+    `Эталон для инварианта I2: SQLite-режим после рефакторинга (волна W2+) не`,
+    `должен быть медленнее. Снят на точке слияния W1: доменная логика ещё в`,
+    `\`db.ts\`, каркас \`src/storage/\` уже в дереве, но рантайм его не использует.`,
+    ``,
     ``,
     `## Условия замера`,
     ``,
     `- Дата: ${report.generated_at}`,
+    `- Коммит: \`${report.git_head}\``,
     `- Node: ${report.node}`,
     `- Платформа: ${report.platform}`,
     `- CPU: ${report.cpu}`,
