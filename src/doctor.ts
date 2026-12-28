@@ -5,7 +5,7 @@ import { MIGRATION_TARGET_SCHEMA_VERSION } from "./migrate-schema.js";
 import { isBrokenId } from "./migrate.js";
 import { D3_CDN_FALLBACK_NOTE, d3Source } from "./d3-asset.js";
 import { countStubSupports } from "./stub.js";
-import { probeFtsHealth, type FtsHealth } from "./fts-health.js";
+import { probeFtsHealth, type FtsHealth } from "./storage/sqlite/fts-health.js";
 import { computeHealth, formatHealthSummary } from "./health.js";
 import { digestPendingParents } from "./digest.js";
 import { sessionize, timelineTsString } from "./sessions.js";

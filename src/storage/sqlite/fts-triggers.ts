@@ -1,4 +1,11 @@
-import type { KnowledgeDB } from "./db.js";
+/**
+ * План 47 S3: FTS-триггеры переехали из `src/fts-triggers.ts` в storage —
+ * `sqlite_master` и `CREATE TRIGGER` принадлежат слою хранилища, а не домену.
+ *
+ * Тип — ядро, а не `KnowledgeDB`: `db.ts` только реэкспортирует этот класс,
+ * а обратная зависимость storage → db дала бы лишнюю связку.
+ */
+import type { SqliteKnowledgeCore } from "./core.js";
 
 export function ftsTriggerDefinitions(trigram = false): Record<string, string> {
   const table = trigram ? "nodes_fts_tri" : "nodes_fts";
@@ -12,7 +19,7 @@ export function ftsTriggerDefinitions(trigram = false): Record<string, string> {
 
 const normalized = (sql: string) => sql.replace(/\bIF\s+NOT\s+EXISTS\b/gi, "").replace(/\s+/g, "").replace(/;$/, "").toLowerCase();
 
-export function readFtsTriggerHealth(db: KnowledgeDB, trigram = false): { healthy: boolean; missing: string[]; wrong: string[] } {
+export function readFtsTriggerHealth(db: SqliteKnowledgeCore, trigram = false): { healthy: boolean; missing: string[]; wrong: string[] } {
   const missing: string[] = [], wrong: string[] = [];
   for (const [name, expected] of Object.entries(ftsTriggerDefinitions(trigram))) {
     const row = db.execSqlFirst("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?", name) as { sql: string } | undefined;
@@ -22,7 +29,7 @@ export function readFtsTriggerHealth(db: KnowledgeDB, trigram = false): { health
   return { healthy: missing.length === 0 && wrong.length === 0, missing, wrong };
 }
 
-export function ensureFtsTriggerSet(db: KnowledgeDB, trigram = false): boolean {
+export function ensureFtsTriggerSet(db: SqliteKnowledgeCore, trigram = false): boolean {
   const health = readFtsTriggerHealth(db, trigram);
   if (health.healthy) return false;
   const definitions = ftsTriggerDefinitions(trigram);

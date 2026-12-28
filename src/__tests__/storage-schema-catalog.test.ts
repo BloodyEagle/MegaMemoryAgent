@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import Database from "libsql";
 import { KnowledgeDB } from "../db.js";
 import { ensureSchema } from "../migrate-schema.js";
-import { ftsTriggerDefinitions } from "../fts-triggers.js";
+import { ftsTriggerDefinitions } from "../storage/sqlite/fts-triggers.js";
 import {
   SCHEMA_INDEXES,
   SCHEMA_TABLES,

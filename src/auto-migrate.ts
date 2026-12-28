@@ -10,7 +10,7 @@ import {
   emptyReport,
   type MigrationReport,
 } from "./migrate-schema.js";
-import { readFtsTriggerHealth } from "./fts-triggers.js";
+import { readFtsTriggerHealth } from "./storage/sqlite/fts-triggers.js";
 import { planIdRepair, applyIdRepair, backupDb } from "./migrate.js";
 
 /**

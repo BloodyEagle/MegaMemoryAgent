@@ -1,4 +1,8 @@
-import type { KnowledgeDB } from "./db.js";
+/**
+ * План 47 S3: проба FTS-индекса переехала из `src/fts-health.ts` в storage.
+ * Запросы к `sqlite_master` — часть слоя хранилища, а не доменной логики.
+ */
+import type { SqliteKnowledgeCore } from "./core.js";
 
 export interface FtsHealth {
   rows: number;
@@ -12,7 +16,7 @@ export interface FtsHealth {
 }
 
 /** Bounded read-only verification of actual MATCH results, not external-content counts. */
-export function probeFtsHealth(db: KnowledgeDB, limit = 20): FtsHealth {
+export function probeFtsHealth(db: SqliteKnowledgeCore, limit = 20): FtsHealth {
   const nodes = Number((db.execSqlFirst("SELECT count(*) AS n FROM nodes") as { n: number }).n);
   const exists = db.execSqlFirst("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes_fts'") !== undefined;
   if (!exists) return { rows: 0, nodes, in_sync: false, status: "absent", checked: 0, misses: 0, completeness: "unknown", detail: "missing" };

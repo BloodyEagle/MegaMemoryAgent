@@ -2,8 +2,8 @@ import { KnowledgeDB } from "./db.js";
 import { normalizeName } from "./norm.js";
 import { planIdRepair, applyIdRepair } from "./migrate.js";
 import { CURRENT_EMBED_MODEL } from "./embed-model.js";
-import { ensureFtsTriggerSet } from "./fts-triggers.js";
-export { readFtsTriggerHealth } from "./fts-triggers.js";
+import { ensureFtsTriggerSet } from "./storage/sqlite/fts-triggers.js";
+export { readFtsTriggerHealth } from "./storage/sqlite/fts-triggers.js";
 
 /**
  * Fork schema migration (plan T0.5): additive-only, upstream-compatible.
