@@ -151,20 +151,6 @@ function writeCategory(row: TimelineRow): WriteCategory | null {
   return null;
 }
 
-function hasTable(db: KnowledgeDB, name: string): boolean {
-  return (
-    db.execSqlFirst(
-      "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-      name
-    ) !== undefined
-  );
-}
-
-function hasColumn(db: KnowledgeDB, table: string, col: string): boolean {
-  const cols = db.pragma(`table_info(${table})`) as Array<{ name: string }>;
-  return cols.some((c) => c.name === col);
-}
-
 /** Локальная копия семантики db.envInt (файл db.ts — владение план 13.1). */
 function envInt(name: string, defaultValue: number): number {
   const raw = process.env[name];
@@ -203,7 +189,7 @@ export function computeHealth(db: KnowledgeDB, opts: HealthOptions = {}): Health
     !Number.isNaN(ts) && (from === null || ts >= from) && ts < now;
 
   // ---- журнал и полнота окна (A3) ----
-  const hasTimeline = hasTable(db, "timeline");
+  const hasTimeline = db.hasTable("timeline");
   const bounds = hasTimeline
     ? db.getTimelineBounds()
     : { first: null, last: null, count: 0 };
@@ -245,10 +231,7 @@ export function computeHealth(db: KnowledgeDB, opts: HealthOptions = {}): Health
   // ---- сессии (единый модуль сессиизации) ----
   const sessions = sessionize(selected);
   const overlapping = sessions.filter((s) => s.entries.some((e) => inWindow(parseTimelineTs(e.timestamp))));
-  const maxSeqRow = hasTimeline && bounds.count > 0
-    ? (db.execSqlFirst("SELECT MAX(seq) AS m FROM timeline") as { m: number | null })
-    : { m: null };
-  const maxSeq = maxSeqRow.m ?? -1;
+  const maxSeq = (hasTimeline && bounds.count > 0 ? db.getTimelineMaxSeq() : null) ?? -1;
   const isUnclosed = (s: { entries: TimelineRow[] }): boolean =>
     s.entries.length > 0 && s.entries[s.entries.length - 1].seq === maxSeq;
 
@@ -323,27 +306,20 @@ export function computeHealth(db: KnowledgeDB, opts: HealthOptions = {}): Health
 
   // ---- agent_nodes_created (A2.1): снимочная метрика происхождения/даты ----
   let agentNodes: AgentNodesCreated;
-  if (!hasColumn(db, "nodes", "created_via") || !hasColumn(db, "nodes", "created_at")) {
+  const nodeColumns = new Set(db.tableColumns("nodes"));
+  if (!nodeColumns.has("created_via") || !nodeColumns.has("created_at")) {
     agentNodes = {
       available: false,
       reason: "в базе нет колонок nodes.created_via/created_at (старая схема) — происхождение за окно недоступно",
     };
   } else {
-    const where = "FROM nodes WHERE created_via = 'agent' AND created_at IS NOT NULL" +
-      (fromStr === null ? " AND created_at < ?" : " AND created_at >= ? AND created_at < ?");
-    const total = (
-      db.execSqlFirst(
-        `SELECT count(*) AS n ${where}`,
-        ...(fromStr === null ? [toStr] : [fromStr, toStr])
-      ) as { n: number }
-    ).n;
-    const softDeleted = (
-      db.execSqlFirst(
-        `SELECT count(*) AS n ${where} AND removed_at IS NOT NULL`,
-        ...(fromStr === null ? [toStr] : [fromStr, toStr])
-      ) as { n: number }
-    ).n;
-    agentNodes = { available: true, count: total, soft_deleted_included: softDeleted, note: AGENT_NODES_NOTE };
+    const counts = db.countAgentNodesCreated(fromStr, toStr);
+    agentNodes = {
+      available: true,
+      count: counts.total,
+      soft_deleted_included: counts.softDeleted,
+      note: AGENT_NODES_NOTE,
+    };
   }
 
   // ---- состояние сейчас: безопорные решения (A2.5/A2.6) ----
@@ -367,18 +343,15 @@ export function computeHealth(db: KnowledgeDB, opts: HealthOptions = {}): Health
     note: SCOPE_NOTE,
   };
 
-  if (!hasTable(db, "edges")) {
+  if (!db.hasTable("edges")) {
     state.unavailable = "в базе нет таблицы edges — живость опор недоступна (старая схема)";
-  } else if (!hasTable(db, "support_baselines")) {
+  } else if (!db.hasTable("support_baselines")) {
     state.unavailable = "в базе нет таблицы support_baselines — подтверждённые снимки недоступны (старая схема)";
   } else {
-    const hasStatusCol = hasColumn(db, "nodes", "status");
-    const hasEpiCol = hasColumn(db, "nodes", "epistemic_status");
-    const hasUntilCol = hasColumn(db, "nodes", "valid_until");
-    const rows = db.execSqlAll(
-      `SELECT id, removed_at${hasStatusCol ? ", status" : ""}${hasEpiCol ? ", epistemic_status" : ""}${hasUntilCol ? ", valid_until" : ""}
-       FROM nodes WHERE kind = 'decision'`
-    ) as Array<Record<string, string | null>>;
+    const hasStatusCol = nodeColumns.has("status");
+    const hasEpiCol = nodeColumns.has("epistemic_status");
+    const hasUntilCol = nodeColumns.has("valid_until");
+    const rows = db.getDecisionScopeRows();
 
     const nowDate = new Date(now);
     const scopeIds = new Set<string>();
@@ -409,14 +382,7 @@ export function computeHealth(db: KnowledgeDB, opts: HealthOptions = {}): Health
     state.decisions_in_scope = scopeIds.size;
 
     if (scopeIds.size > 0) {
-      const live = db.execSqlAll(
-        `SELECT n.id,
-           EXISTS (SELECT 1 FROM edges e JOIN nodes t ON t.id = e.to_id AND t.removed_at IS NULL
-                   WHERE e.from_id = n.id AND e.relation = 'informed_by' AND e.removed_at IS NULL) AS has_live,
-           EXISTS (SELECT 1 FROM support_baselines b WHERE b.decision_id = n.id AND b.superseded_at IS NULL) AS has_active_b,
-           EXISTS (SELECT 1 FROM support_baselines b WHERE b.decision_id = n.id AND b.superseded_at IS NOT NULL) AS has_superseded_b
-         FROM nodes n WHERE n.removed_at IS NULL AND n.kind = 'decision'`
-      ) as Array<{ id: string; has_live: number; has_active_b: number; has_superseded_b: number }>;
+      const live = db.getDecisionSupportFlags();
 
       const snapshotIds: Array<{ id: string; activeB: number; supersededB: number }> = [];
       for (const r of live) {

@@ -737,6 +737,24 @@ export interface TimelineActivity {
 }
 
 /**
+ * Строка журнала `timeline`, минимально достаточная для сессиизации,
+ * health-метрик и диагностики.
+ *
+ * План 47 S3: тип живёт здесь, потому что его читают ядро (`core.ts`),
+ * `sessions.ts` и `health.ts`; `sessions.ts` реэкспортирует его под прежним
+ * именем, чтобы не править потребителей.
+ */
+export interface TimelineRow {
+  seq: number;
+  timestamp: string;
+  tool: string;
+  params: string;
+  is_write: number;
+  is_error: number;
+  affected_ids: string;
+}
+
+/**
  * План 13 §2.1: контракт действия в конце ответа understand. must_read — до 3
  * ссылок из file_refs узлов ответа; skip — целые файлы, покрытые карточками;
  * followups — до 3 вызовов с готовыми аргументами (приоритет: check_artifacts

@@ -1,4 +1,5 @@
 import type { KnowledgeDB } from "./db.js";
+import type { TimelineRow } from "./types.js";
 
 /**
  * Единый модуль сессиизации (план 20+21 v3 §6.A3): 30-минутный алгоритм
@@ -9,21 +10,20 @@ import type { KnowledgeDB } from "./db.js";
  * Сессии через границу окна обрабатываются явным ОГРАНИЧЕННЫМ обходом назад
  * до реального разрыва (фиксированные +30 минут не гарантируют начало
  * длинной сессии) и вперёд до разрыва (закрытие последней сессии).
+ *
+ * План 47 S3: SQL за записи журнала ушёл в ядро (`getTimelineRowsInWindow`,
+ * `getTimelineRowBefore`, `getTimelineRowAfter`), а тип строки — в `types.ts`.
  */
 
 /** Разрыв между соседними записями больше этого числа минут = новая сессия. */
 export const SESSION_GAP_MINUTES = 30;
 
-/** Строка журнала timeline, достаточная для сессиизации и health-метрик. */
-export interface TimelineRow {
-  seq: number;
-  timestamp: string;
-  tool: string;
-  params: string;
-  is_write: number;
-  is_error: number;
-  affected_ids: string;
-}
+/**
+ * Строка журнала `timeline`, достаточная для сессиизации и health-метрик.
+ *
+ * Реэкспорт: `funnel.ts` и `health.ts` импортируют `TimelineRow` отсюда.
+ */
+export type { TimelineRow };
 
 export interface Session<T> {
   start: number;
@@ -62,37 +62,6 @@ export function sessionize<T extends { timestamp: string }>(rows: T[]): Array<Se
   return sessions;
 }
 
-const TIMELINE_COLS = "seq, timestamp, tool, params, is_write, is_error, affected_ids";
-
-function fetchRows(db: KnowledgeDB, where: string, ...params: unknown[]): TimelineRow[] {
-  return db.execSqlAll(
-    `SELECT ${TIMELINE_COLS} FROM timeline ${where} ORDER BY seq ASC`,
-    ...params
-  ) as TimelineRow[];
-}
-
-/** Ближайшая запись ДО данной по времени (timestamp, затем seq — для равных секунд). */
-function prevInTime(db: KnowledgeDB, row: TimelineRow): TimelineRow | null {
-  const rows = db.execSqlAll(
-    `SELECT ${TIMELINE_COLS} FROM timeline
-     WHERE (timestamp < ?) OR (timestamp = ? AND seq < ?)
-     ORDER BY timestamp DESC, seq DESC LIMIT 1`,
-    row.timestamp, row.timestamp, row.seq
-  ) as TimelineRow[];
-  return rows.length > 0 ? rows[0] : null;
-}
-
-/** Ближайшая запись ПОСЛЕ данной по времени (timestamp, затем seq). */
-function nextInTime(db: KnowledgeDB, row: TimelineRow): TimelineRow | null {
-  const rows = db.execSqlAll(
-    `SELECT ${TIMELINE_COLS} FROM timeline
-     WHERE (timestamp > ?) OR (timestamp = ? AND seq > ?)
-     ORDER BY timestamp ASC, seq ASC LIMIT 1`,
-    row.timestamp, row.timestamp, row.seq
-  ) as TimelineRow[];
-  return rows.length > 0 ? rows[0] : null;
-}
-
 /**
  * Выбрать записи для сессиизации в окне [from, to) (ms; from=null — без
  * нижней границы). К записям окна добавляется:
@@ -115,10 +84,7 @@ export function selectTimelineWindow(
   const fromStr = from === null ? null : timelineTsString(from);
   const toStr = timelineTsString(to);
 
-  const inWindow =
-    fromStr === null
-      ? fetchRows(db, "WHERE timestamp < ?", toStr)
-      : fetchRows(db, "WHERE timestamp >= ? AND timestamp < ?", fromStr, toStr);
+  const inWindow = db.getTimelineRowsInWindow(fromStr, toStr);
 
   const selected = [...inWindow];
   if (inWindow.length === 0) return selected;
@@ -126,7 +92,7 @@ export function selectTimelineWindow(
   // Обход назад по времени, пока записи цепляются с разрывом ≤ 30 мин.
   let prev = inWindow[0];
   for (;;) {
-    const cand = prevInTime(db, prev);
+    const cand = db.getTimelineRowBefore(prev.timestamp, prev.seq);
     if (!cand) break; // журнал начался — наблюдаемого начала сессии нет
     const cTs = parseTimelineTs(cand.timestamp);
     const pTs = parseTimelineTs(prev.timestamp);
@@ -138,7 +104,7 @@ export function selectTimelineWindow(
   // Обход вперёд по времени: закрытие сессии, пересекающей верхнюю границу.
   let last = inWindow[inWindow.length - 1];
   for (;;) {
-    const next = nextInTime(db, last);
+    const next = db.getTimelineRowAfter(last.timestamp, last.seq);
     if (!next) break; // журнал кончился — сессия не закрыта
     const fTs = parseTimelineTs(next.timestamp);
     const lTs = parseTimelineTs(last.timestamp);

@@ -9,6 +9,7 @@ import type {
   SupportBaselineRow,
   SupportRevisionRow,
   MergeConflictRow,
+  TimelineRow,
 } from "../../types.js";
 import { normalizeName } from "../../norm.js";
 import { looksLikeFileRefAnchor } from "../../stub.js";
@@ -169,6 +170,41 @@ const sameVectorProfile = (a: string, b: string): boolean => {
     return normalize(a) === normalize(b);
   } catch { return false; }
 };
+
+/** Колонки журнала, достаточные для `TimelineRow` (единый источник для запросов). */
+const TIMELINE_COLUMNS =
+  "seq, timestamp, tool, params, is_write, is_error, affected_ids";
+
+/** Снимок метрик для `healthReport` — план 47 S3. */
+export interface HealthSnapshot {
+  nodes: number;
+  vectors: number;
+  digests: number;
+  digests_stale: number;
+  empty_ids: number;
+  orphan_edges: number;
+}
+
+/**
+ * Снимок диагностики для `runDoctor` — план 47 S3.
+ *
+ * `null` означает «проверка недоступна на этой схеме»: доктор обязан честно
+ * пропустить блок, а не напечатать ноль, который выглядел бы как «всё чисто».
+ */
+export interface DoctorDiagnostics {
+  broken_ids: number;
+  pending_embeddings: number;
+  orphan_edges: number;
+  tombstoned_edges: number | null;
+  tombstones_between_live: number | null;
+  live_edges_at_removed: number | null;
+  validated_without_scope: number | null;
+  epistemic_transitions_without_reason: number | null;
+  nodes_without_edges: number;
+  stale_nodes: number;
+  active_nodes: number;
+  live_node_ids: string[];
+}
 
 /**
  * Синхронное ядро SQLite: все доменные методы знания.
@@ -3080,6 +3116,312 @@ export class SqliteKnowledgeCore {
         .get() as { count: number }
     ).count;
     return { nodes, edges, removed, edges_removed: edgesRemoved };
+  }
+
+  // ---- План 47 S3: снимки health/diagnostics ----
+  //
+  // `doctor.ts`, `health.ts` и `sessions.ts` больше не пишут SQL: всё, что им
+  // нужно, собрано ниже. Запросы перенесены дословно — те же предикаты и
+  // порядок, — чтобы отчёты не разъехались; меняется только место жительства.
+  //
+  // Почему снимками, а не двадцатью методами-счётчиками: doctor и health
+  // читают эти значения вместе, и каждый отдельный метод — это отдельный
+  //  round-trip и отдельная точка, где предикат можно рассинхронизировать.
+
+  /** Таблица или view существует. */
+  hasTable(name: string): boolean {
+    return (
+      this.db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name = ?")
+        .get(name) !== undefined
+    );
+  }
+
+  /** Имена колонок таблицы; пусто — таблицы нет. */
+  tableColumns(table: string): string[] {
+    const rows = this.db.pragma(`table_info(${table})`) as Array<{ name: string }>;
+    return rows.map((row) => row.name);
+  }
+
+  /** Есть ли живые узлы — дешёвая проба «память пуста». */
+  hasLiveNodes(): boolean {
+    return (
+      this.db.prepare("SELECT 1 FROM nodes WHERE removed_at IS NULL LIMIT 1").get() !== undefined
+    );
+  }
+
+  /** Максимальный seq журнала; null — журнал пуст. */
+  getTimelineMaxSeq(): number | null {
+    const row = this.db.prepare("SELECT MAX(seq) AS m FROM timeline").get() as {
+      m: number | null;
+    };
+    return row.m;
+  }
+
+  /**
+   * Записи журнала в окне `[fromStr, toStr)`. `fromStr = null` — без нижней
+   * границы. Порядок — по `seq`; те же колонки, что в `TimelineRow`.
+   */
+  getTimelineRowsInWindow(fromStr: string | null, toStr: string): TimelineRow[] {
+    const sql =
+      fromStr === null
+        ? `SELECT ${TIMELINE_COLUMNS} FROM timeline WHERE timestamp < ? ORDER BY seq ASC`
+        : `SELECT ${TIMELINE_COLUMNS} FROM timeline
+           WHERE timestamp >= ? AND timestamp < ? ORDER BY seq ASC`;
+    const params = fromStr === null ? [toStr] : [fromStr, toStr];
+    return this.db.prepare(sql).all(...params) as TimelineRow[];
+  }
+
+  /** Ближайшая запись строго раньше `(timestamp, seq)`; null — журнала раньше нет. */
+  getTimelineRowBefore(timestamp: string, seq: number): TimelineRow | null {
+    const rows = this.db
+      .prepare(
+        `SELECT ${TIMELINE_COLUMNS} FROM timeline
+         WHERE (timestamp < ?) OR (timestamp = ? AND seq < ?)
+         ORDER BY timestamp DESC, seq DESC LIMIT 1`
+      )
+      .all(timestamp, timestamp, seq) as TimelineRow[];
+    return rows[0] ?? null;
+  }
+
+  /** Ближайшая запись строго позже `(timestamp, seq)`; null — позже записей нет. */
+  getTimelineRowAfter(timestamp: string, seq: number): TimelineRow | null {
+    const rows = this.db
+      .prepare(
+        `SELECT ${TIMELINE_COLUMNS} FROM timeline
+         WHERE (timestamp > ?) OR (timestamp = ? AND seq > ?)
+         ORDER BY timestamp ASC, seq ASC LIMIT 1`
+      )
+      .all(timestamp, timestamp, seq) as TimelineRow[];
+    return rows[0] ?? null;
+  }
+
+  /**
+   * Метрики для `healthReport`: узлы, векторы, digest'ы (вместе с устаревшими),
+   * битые id и сироты среди рёбер. Один вызов вместо шести запросов на месте.
+   */
+  getHealthSnapshot(): HealthSnapshot {
+    const count = (sql: string): number =>
+      (this.db.prepare(sql).get() as { n: number }).n;
+    return {
+      nodes: count("SELECT count(*) AS n FROM nodes WHERE removed_at IS NULL"),
+      vectors: count(
+        "SELECT count(*) AS n FROM nodes WHERE embedding IS NOT NULL AND removed_at IS NULL"
+      ),
+      digests: count(
+        "SELECT count(*) AS n FROM nodes WHERE kind = 'digest' AND removed_at IS NULL"
+      ),
+      // Устаревший digest: ребёнок обновлён позже самого digest.
+      digests_stale: count(`
+        SELECT count(*) AS n FROM nodes d
+        WHERE d.kind = 'digest' AND d.removed_at IS NULL
+          AND EXISTS (
+            SELECT 1 FROM nodes c
+            WHERE c.parent_id = d.parent_id AND c.id != d.id
+              AND c.removed_at IS NULL AND c.kind != 'digest'
+              AND c.updated_at > d.updated_at
+          )
+      `),
+      empty_ids: count(
+        "SELECT count(*) AS n FROM nodes WHERE removed_at IS NULL AND (id = '' OR id LIKE '%/')"
+      ),
+      orphan_edges: count(
+        `SELECT count(*) AS n FROM edges
+         WHERE from_id NOT IN (SELECT id FROM nodes)
+            OR to_id NOT IN (SELECT id FROM nodes)`
+      ),
+    };
+  }
+
+  /**
+   * Диагностика для `runDoctor`: все счётчики отчёта одним снимком.
+   *
+   * Значения, зависящие от наличия колонки/таблицы, возвращаются `null` —
+   * doctor обязан на старой базе честно пропускать блок, а не падать.
+   */
+  getDoctorDiagnostics(): DoctorDiagnostics {
+    const count = (sql: string, ...params: unknown[]): number =>
+      (this.db.prepare(sql).get(...params) as { n: number }).n;
+
+    const nodesColumns = new Set(this.tableColumns("nodes"));
+    const edgesColumns = new Set(this.tableColumns("edges"));
+    const hasStatus = nodesColumns.has("status");
+    const hasEpistemic = nodesColumns.has("epistemic_status");
+    const hasEdgesRemovedAt = edgesColumns.has("removed_at");
+
+    const diagnostics: DoctorDiagnostics = {
+      broken_ids: count("SELECT count(*) AS n FROM nodes WHERE id = '' OR id LIKE '%/'"),
+      pending_embeddings: hasStatus
+        ? count(
+            "SELECT count(*) AS n FROM nodes WHERE embedding IS NULL AND removed_at IS NULL AND status = 'active'"
+          )
+        : count(
+            "SELECT count(*) AS n FROM nodes WHERE embedding IS NULL AND removed_at IS NULL"
+          ),
+      orphan_edges: count(
+        `SELECT count(*) AS n FROM edges
+         WHERE from_id NOT IN (SELECT id FROM nodes)
+            OR to_id NOT IN (SELECT id FROM nodes)`
+      ),
+      tombstoned_edges: null,
+      tombstones_between_live: null,
+      live_edges_at_removed: null,
+      validated_without_scope: null,
+      epistemic_transitions_without_reason: null,
+      nodes_without_edges: count(
+        `SELECT count(*) AS n FROM nodes n
+         WHERE n.removed_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM edges e WHERE e.from_id = n.id OR e.to_id = n.id)`
+      ),
+      stale_nodes: hasStatus
+        ? count("SELECT count(*) AS n FROM nodes WHERE removed_at IS NULL AND status != 'active'")
+        : 0,
+      active_nodes: hasStatus
+        ? count("SELECT count(*) AS n FROM nodes WHERE removed_at IS NULL AND status = 'active'")
+        : 0,
+      live_node_ids: (
+        this.db
+          .prepare("SELECT id FROM nodes WHERE removed_at IS NULL")
+          .all() as Array<{ id: string }>
+      ).map((row) => row.id),
+    };
+
+    if (hasEdgesRemovedAt) {
+      diagnostics.tombstoned_edges = count(
+        "SELECT count(*) AS n FROM edges WHERE removed_at IS NOT NULL"
+      );
+      diagnostics.tombstones_between_live = count(
+        `SELECT count(*) AS n FROM edges e
+         WHERE e.removed_at IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM nodes f WHERE f.id = e.from_id AND f.removed_at IS NOT NULL)
+           AND NOT EXISTS (SELECT 1 FROM nodes t WHERE t.id = e.to_id AND t.removed_at IS NOT NULL)`
+      );
+      diagnostics.live_edges_at_removed = count(
+        `SELECT count(*) AS n FROM edges e
+         WHERE e.removed_at IS NULL
+           AND (EXISTS (SELECT 1 FROM nodes f WHERE f.id = e.from_id AND f.removed_at IS NOT NULL)
+             OR EXISTS (SELECT 1 FROM nodes t WHERE t.id = e.to_id AND t.removed_at IS NOT NULL))`
+      );
+    }
+
+    if (hasEpistemic) {
+      diagnostics.validated_without_scope = count(
+        `SELECT count(*) AS n FROM nodes
+         WHERE epistemic_status = 'validated'
+           AND (status_scope IS NULL OR status_scope NOT LIKE '%"artifact"%')`
+      );
+      const historyColumns = this.tableColumns("status_history");
+      diagnostics.epistemic_transitions_without_reason = historyColumns.includes("field")
+        ? count(
+            `SELECT count(*) AS n FROM status_history
+             WHERE field = 'epistemic_status' AND (reason IS NULL OR reason = '')`
+          )
+        : 0;
+    }
+
+    return diagnostics;
+  }
+
+  /**
+   * Узлы-решения для отчёта health: снимаются только существующие колонки —
+   * на базе до v5 их нет, и `SELECT status` уронил бы отчёт.
+   */
+  getDecisionScopeRows(): Array<{
+    id: string;
+    removed_at: string | null;
+    status: string | null;
+    epistemic_status: string | null;
+    valid_until: string | null;
+  }> {
+    const columns = new Set(this.tableColumns("nodes"));
+    const select = [
+      "id",
+      "removed_at",
+      columns.has("status") ? "status" : "NULL AS status",
+      columns.has("epistemic_status") ? "epistemic_status" : "NULL AS epistemic_status",
+      columns.has("valid_until") ? "valid_until" : "NULL AS valid_until",
+    ].join(", ");
+    return this.db
+      .prepare(`SELECT ${select} FROM nodes WHERE kind = 'decision'`)
+      .all() as Array<{
+      id: string;
+      removed_at: string | null;
+      status: string | null;
+      epistemic_status: string | null;
+      valid_until: string | null;
+    }>;
+  }
+
+  /**
+   * Признаки живости опор для каждого решения — один запрос вместо трёх
+   * EXISTS на месте. Пустой массив, если таблиц-источников нет (старая база).
+   */
+  getDecisionSupportFlags(): Array<{
+    id: string;
+    has_live: number;
+    has_active_b: number;
+    has_superseded_b: number;
+  }> {
+    if (!this.hasTable("edges") || !this.hasTable("support_baselines")) return [];
+    return this.db
+      .prepare(
+        `SELECT n.id,
+           EXISTS (SELECT 1 FROM edges e JOIN nodes t ON t.id = e.to_id AND t.removed_at IS NULL
+                   WHERE e.from_id = n.id AND e.relation = 'informed_by' AND e.removed_at IS NULL) AS has_live,
+           EXISTS (SELECT 1 FROM support_baselines b WHERE b.decision_id = n.id AND b.superseded_at IS NULL) AS has_active_b,
+           EXISTS (SELECT 1 FROM support_baselines b WHERE b.decision_id = n.id AND b.superseded_at IS NOT NULL) AS has_superseded_b
+         FROM nodes n WHERE n.removed_at IS NULL AND n.kind = 'decision'`
+      )
+      .all() as Array<{
+      id: string;
+      has_live: number;
+      has_active_b: number;
+      has_superseded_b: number;
+    }>;
+  }
+
+  /**
+   * Узлы, созданные агентом в окне `[fromStr, toStr)`; `null` — без нижней
+   * границы. `softDeleted` включает удалённые в том же окне.
+   */
+  countAgentNodesCreated(
+    fromStr: string | null,
+    toStr: string
+  ): { total: number; softDeleted: number } {
+    const range =
+      fromStr === null
+        ? "created_at < ?"
+        : "created_at >= ? AND created_at < ?";
+    const params = fromStr === null ? [toStr] : [fromStr, toStr];
+    const where = `FROM nodes WHERE created_via = 'agent' AND created_at IS NOT NULL AND ${range}`;
+    const count = (sql: string, args: unknown[]): number =>
+      (this.db.prepare(sql).get(...args) as { n: number }).n;
+    return {
+      total: count(`SELECT count(*) AS n ${where}`, params),
+      softDeleted: count(`SELECT count(*) AS n ${where} AND removed_at IS NOT NULL`, params),
+    };
+  }
+
+  /** Пины repo_path наблюдений артефактов (для конвертации в портабельные). */
+  getArtifactPins(): Array<{ node_id: string; kind: string; ref: string; repo_path: string }> {
+    if (!this.hasTable("node_artifacts")) return [];
+    return this.db
+      .prepare(
+        "SELECT node_id, kind, ref, repo_path FROM node_artifacts WHERE repo_path IS NOT NULL"
+      )
+      .all() as Array<{ node_id: string; kind: string; ref: string; repo_path: string }>;
+  }
+
+  /** Переписать закрепление наблюдения артефакта на портабельный путь. */
+  updateArtifactRepoPath(
+    pin: { node_id: string; kind: string; ref: string },
+    repoPath: string
+  ): void {
+    this.db
+      .prepare(
+        "UPDATE node_artifacts SET repo_path = ? WHERE node_id = ? AND kind = ? AND ref = ?"
+      )
+      .run(repoPath, pin.node_id, pin.kind, pin.ref);
   }
 
   /**

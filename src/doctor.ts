@@ -14,14 +14,13 @@ import { toPortableRepoPath } from "./db-path.js";
 import path from "node:path";
 
 function noRecordsWarning(db: KnowledgeDB): string | undefined {
-  if (!db.execSqlFirst("SELECT 1 FROM nodes WHERE removed_at IS NULL LIMIT 1")) return undefined;
-  if (!db.execSqlFirst("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'timeline'")) return undefined;
+  if (!db.hasLiveNodes()) return undefined;
+  if (!db.hasTable("timeline")) return undefined;
   const now = Date.now();
-  const rows = db.execSqlAll(
-    `SELECT timestamp, tool, is_write, is_error FROM timeline
-     WHERE timestamp >= ? AND timestamp < ? ORDER BY seq ASC`,
-    timelineTsString(now - 14 * 86_400_000), timelineTsString(now)
-  ) as Array<{ timestamp: string; tool: string; is_write: number; is_error: number }>;
+  const rows = db.getTimelineRowsInWindow(
+    timelineTsString(now - 14 * 86_400_000),
+    timelineTsString(now)
+  );
   if (rows.some((row) => row.is_write === 1 && row.is_error === 0)) return undefined;
   const understandSessions = sessionize(rows).filter((session) =>
     session.entries.some((row) => row.tool === "understand" && row.is_error === 0)
@@ -76,65 +75,20 @@ export interface HealthReport {
 
 /** Collect all metrics in one pass — read-only, safe on any db state. */
 export function healthReport(db: KnowledgeDB): HealthReport {
-  const nodesCount = (
-    db.execSqlFirst(
-      "SELECT count(*) AS n FROM nodes WHERE removed_at IS NULL"
-    ) as { n: number }
-  ).n;
-
-  const vectorsHave = (
-    db.execSqlFirst(
-      "SELECT count(*) AS n FROM nodes WHERE embedding IS NOT NULL AND removed_at IS NULL"
-    ) as { n: number }
-  ).n;
-
+  const snapshot = db.getHealthSnapshot();
   const ftsHealth = probeFtsHealth(db);
-
-  const digestCount = (
-    db.execSqlFirst(
-      "SELECT count(*) AS n FROM nodes WHERE kind = 'digest' AND removed_at IS NULL"
-    ) as { n: number }
-  ).n;
-  // Stale digest: some child was updated after the digest itself.
-  const digestStale = (
-    db.execSqlFirst(`
-      SELECT count(*) AS n FROM nodes d
-      WHERE d.kind = 'digest' AND d.removed_at IS NULL
-        AND EXISTS (
-          SELECT 1 FROM nodes c
-          WHERE c.parent_id = d.parent_id AND c.id != d.id
-            AND c.removed_at IS NULL AND c.kind != 'digest'
-            AND c.updated_at > d.updated_at
-        )
-    `) as { n: number }
-  ).n;
-
-  const emptyIds = (
-    db.execSqlFirst(
-      "SELECT count(*) AS n FROM nodes WHERE removed_at IS NULL AND (id = '' OR id LIKE '%/')"
-    ) as { n: number }
-  ).n;
-
-  const orphanEdges = (
-    db.execSqlFirst(
-      `SELECT count(*) AS n FROM edges
-       WHERE from_id NOT IN (SELECT id FROM nodes)
-          OR to_id NOT IN (SELECT id FROM nodes)`
-    ) as { n: number }
-  ).n;
-
   const mem = process.memoryUsage();
 
   return {
     schema_version: db.getMetaValue("schema_version") ?? "",
     embed_model: db.getMetaValue("embed_model") ?? "",
     embed_dim: Number(db.getMetaValue("embed_dim") ?? 0),
-    nodes: nodesCount,
-    vectors: { have: vectorsHave, total: nodesCount },
+    nodes: snapshot.nodes,
+    vectors: { have: snapshot.vectors, total: snapshot.nodes },
     fts: ftsHealth,
-    digests: { count: digestCount, stale: digestStale },
-    empty_ids: emptyIds,
-    orphan_edges: orphanEdges,
+    digests: { count: snapshot.digests, stale: snapshot.digests_stale },
+    empty_ids: snapshot.empty_ids,
+    orphan_edges: snapshot.orphan_edges,
     model_loaded: isModelLoaded(),
     rss_mb: Math.round(mem.rss / (1024 * 1024)),
   };
@@ -225,13 +179,15 @@ export function runDoctor(db: KnowledgeDB): {
   };
 
   // Non-migrated dbs lack fork columns — queries must degrade gracefully.
-  const hasColumn = (table: string, col: string): boolean =>
-    (db.pragma(`table_info(${table})`) as Array<{ name: string }>).some(
-      (c) => c.name === col
-    );
-  const hasStatus = hasColumn("nodes", "status");
-  const hasEpistemic = hasColumn("nodes", "epistemic_status");
-  const hasEdgesRemovedAt = hasColumn("edges", "removed_at");
+  const nodeColumns = new Set(db.tableColumns("nodes"));
+  const edgeColumns = new Set(db.tableColumns("edges"));
+  const hasStatus = nodeColumns.has("status");
+  const hasEpistemic = nodeColumns.has("epistemic_status");
+  const hasEdgesRemovedAt = edgeColumns.has("removed_at");
+
+  // План 47 S3: все счётчики отчёта — одним снимком из ядра. doctor больше не
+  // пишет SQL, поэтому не может рассинхронизировать предикат с health.ts.
+  const diagnostics = db.getDoctorDiagnostics();
 
   // Plan 1 §6.0: PRAGMA user_version is a SECOND version stamp, independent
   // of meta.schema_version above. Without this check "the migration ran" and
@@ -289,9 +245,7 @@ export function runDoctor(db: KnowledgeDB): {
   // repo-относительные (портабельные между машинами). Информационная
   // проверка: остаток абсолютных — закрепления вне найденного корня репо.
   try {
-    const pins = db.execSqlAll(
-      "SELECT node_id, kind, ref, repo_path FROM node_artifacts WHERE repo_path IS NOT NULL"
-    ) as Array<{ node_id: string; kind: string; ref: string; repo_path: string }>;
+    const pins = db.getArtifactPins();
     let converted = 0;
     let absolute = 0;
     for (const pin of pins) {
@@ -301,13 +255,7 @@ export function runDoctor(db: KnowledgeDB): {
         absolute += 1;
         continue;
       }
-      db.execSqlRun(
-        "UPDATE node_artifacts SET repo_path = ? WHERE node_id = ? AND kind = ? AND ref = ?",
-        portable,
-        pin.node_id,
-        pin.kind,
-        pin.ref
-      );
+      db.updateArtifactRepoPath(pin, portable);
       converted += 1;
     }
     add(
@@ -322,9 +270,7 @@ export function runDoctor(db: KnowledgeDB): {
   }
 
   // legacy ids
-  const broken = (db.execSqlFirst(
-    `SELECT count(*) AS n FROM nodes WHERE id = '' OR id LIKE '%/'`
-  ) as { n: number }).n;
+  const broken = diagnostics.broken_ids;
   add(
     "node ids",
     broken === 0,
@@ -332,10 +278,7 @@ export function runDoctor(db: KnowledgeDB): {
   );
 
   // active nodes without embedding
-  const statusFilter = hasStatus ? " AND status = 'active'" : "";
-  const pending = (db.execSqlFirst(
-    `SELECT count(*) AS n FROM nodes WHERE embedding IS NULL AND removed_at IS NULL${statusFilter}`
-  ) as { n: number }).n;
+  const pending = diagnostics.pending_embeddings;
   add(
     "embeddings",
     true, // informational — reembed pending is a normal state, not an error
@@ -347,27 +290,16 @@ export function runDoctor(db: KnowledgeDB): {
   );
 
   // orphan edges
-  const orphans = (db.execSqlFirst(
-    `SELECT count(*) AS n FROM edges
-     WHERE from_id NOT IN (SELECT id FROM nodes)
-        OR to_id NOT IN (SELECT id FROM nodes)`
-  ) as { n: number }).n;
+  const orphans = diagnostics.orphan_edges;
   add("edges", orphans === 0, orphans === 0 ? "no orphans" : `${orphans} orphaned edge(s)`);
 
   // ---- Plan 1 §6: tombstones and the epistemic axis ----
 
-  if (hasEdgesRemovedAt) {
+  if (hasEdgesRemovedAt && diagnostics.tombstoned_edges !== null) {
     // §6.1: tombstoned edges — count them, and flag tombstones between two
     // live nodes (a likely pointless unlink).
-    const tombstoned = (db.execSqlFirst(
-      "SELECT count(*) AS n FROM edges WHERE removed_at IS NOT NULL"
-    ) as { n: number }).n;
-    const tombstonedBetweenLive = (db.execSqlFirst(
-      `SELECT count(*) AS n FROM edges e
-       WHERE e.removed_at IS NOT NULL
-         AND NOT EXISTS (SELECT 1 FROM nodes f WHERE f.id = e.from_id AND f.removed_at IS NOT NULL)
-         AND NOT EXISTS (SELECT 1 FROM nodes t WHERE t.id = e.to_id AND t.removed_at IS NOT NULL)`
-    ) as { n: number }).n;
+    const tombstoned = diagnostics.tombstoned_edges;
+    const tombstonedBetweenLive = diagnostics.tombstones_between_live ?? 0;
     add(
       "edge tombstones",
       true, // informational — tombstones are history, not damage
@@ -376,12 +308,7 @@ export function runDoctor(db: KnowledgeDB): {
     );
 
     // §6.2: live edges pointing at a soft-removed node — desync, must be 0.
-    const liveAtRemoved = (db.execSqlFirst(
-      `SELECT count(*) AS n FROM edges e
-       WHERE e.removed_at IS NULL
-         AND (EXISTS (SELECT 1 FROM nodes f WHERE f.id = e.from_id AND f.removed_at IS NOT NULL)
-           OR EXISTS (SELECT 1 FROM nodes t WHERE t.id = e.to_id AND t.removed_at IS NOT NULL))`
-    ) as { n: number }).n;
+    const liveAtRemoved = diagnostics.live_edges_at_removed ?? 0;
     add(
       "edge/node removal sync",
       liveAtRemoved === 0,
@@ -405,11 +332,7 @@ export function runDoctor(db: KnowledgeDB): {
 
     // §6.3a: validated without a scope, or without an artifact in it —
     // by plan rules it must not be trusted as confirmed.
-    const unscoped = (db.execSqlFirst(
-      `SELECT count(*) AS n FROM nodes
-       WHERE epistemic_status = 'validated'
-         AND (status_scope IS NULL OR status_scope NOT LIKE '%"artifact"%')`
-    ) as { n: number }).n;
+    const unscoped = diagnostics.validated_without_scope ?? 0;
     add(
       "validated scope",
       unscoped === 0,
@@ -421,21 +344,7 @@ export function runDoctor(db: KnowledgeDB): {
     // §6.4: epistemic transitions without a reason (legacy rows excluded —
     // they predate the field column and have no reason by design). The table
     // is created lazily, so it may not exist yet on a fresh db.
-    const hasHistory =
-      db.execSqlFirst(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='status_history'"
-      ) !== undefined;
-    const hasHistoryField =
-      hasHistory &&
-      (db.pragma("table_info(status_history)") as Array<{ name: string }>).some(
-        (c) => c.name === "field"
-      );
-    const noReason = hasHistoryField
-      ? (db.execSqlFirst(
-          `SELECT count(*) AS n FROM status_history
-           WHERE field = 'epistemic_status' AND (reason IS NULL OR reason = '')`
-        ) as { n: number }).n
-      : 0;
+    const noReason = diagnostics.epistemic_transitions_without_reason ?? 0;
     add(
       "epistemic history",
       noReason === 0,
@@ -509,11 +418,7 @@ export function runDoctor(db: KnowledgeDB): {
   // ---- В18: graph health (informational) ----
 
   // Nodes without any edge — isolated facts, hard to navigate.
-  const noEdges = (db.execSqlFirst(`
-    SELECT count(*) AS n FROM nodes n
-    WHERE n.removed_at IS NULL
-      AND NOT EXISTS (SELECT 1 FROM edges e WHERE e.from_id = n.id OR e.to_id = n.id)
-  `) as { n: number }).n;
+  const noEdges = diagnostics.nodes_without_edges;
   add(
     "edge coverage",
     true,
@@ -521,23 +426,14 @@ export function runDoctor(db: KnowledgeDB): {
   );
 
   // Stale share (superseded/deprecated).
-  const stale = (db.execSqlFirst(
-    hasStatus
-      ? `SELECT count(*) AS n FROM nodes WHERE removed_at IS NULL AND status != 'active'`
-      : "SELECT 0 AS n"
-  ) as { n: number }).n;
-  add("stale nodes", true, `${stale} superseded/deprecated`);
+  add("stale nodes", true, `${diagnostics.stale_nodes} superseded/deprecated`);
 
   // ---- 2.1.12 F1: срок годности фактов ----
   // Просроченные факты уже не отдаются understand, но в графе они видны.
   // Доля больше 10% активных узлов — база гниёт: владелец либо продлевает
   // сроки, либо переводит узлы в superseded/refuted.
   const expiredCount = db.countExpiredNodes();
-  const activeCount = (db.execSqlFirst(
-    hasStatus
-      ? `SELECT count(*) AS n FROM nodes WHERE removed_at IS NULL AND status = 'active'`
-      : "SELECT 0 AS n"
-  ) as { n: number }).n;
+  const activeCount = diagnostics.active_nodes;
   const expiredRatio = activeCount > 0 ? expiredCount / activeCount : 0;
   add(
     "expired nodes",
@@ -549,12 +445,9 @@ export function runDoctor(db: KnowledgeDB): {
 
   // М8: ids differing only by case collide on case-insensitive filesystems
   // (macOS, Windows) in the markdown export.
-  const idRows = db.execSqlAll(
-    "SELECT id FROM nodes WHERE removed_at IS NULL"
-  ) as Array<{ id: string }>;
   const seenLower = new Map<string, string>();
   let caseClash = 0;
-  for (const { id } of idRows) {
+  for (const id of diagnostics.live_node_ids) {
     const lower = id.toLowerCase();
     const existing = seenLower.get(lower);
     if (existing !== undefined && existing !== id) caseClash += 1;
