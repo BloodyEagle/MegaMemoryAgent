@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.19.1 (2026-12-29)
+
+### Fixed
+
+- `update_concept`: parent_id cycle detection walks ancestors through
+  soft-removed nodes. `removeConcept` does not block removing a node that
+  still has children, so moving a concept under a live child of a removed
+  intermediate silently created a cycle in the parent graph; the reparent is
+  now rejected with the usual cycle error. Deliberate fork divergence:
+  upstream 0xK3vin still stops the walk at removed nodes.
+
 ## 2.19.0 (2026-12-27)
 
 ### Added
