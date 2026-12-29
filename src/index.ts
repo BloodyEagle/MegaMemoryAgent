@@ -824,6 +824,13 @@ async function startMcpServer() {
         summary: z.string().optional().describe("Updated summary"),
         why: z.string().optional().describe("Updated rationale"),
         file_refs: z.array(z.string()).optional().describe("Updated file references"),
+        parent_id: z
+          .string()
+          .nullable()
+          .optional()
+          .describe(
+            "New parent concept ID; pass null to make this concept a root. Empty string is treated as omitted. The concept's own ID does not change."
+          ),
         epistemic_status: z.enum(["open", "validated", "refuted", "abandoned"]).optional().describe("Epistemic verdict transition; epistemic_reason is mandatory with it. Valid moves: open->validated/refuted/abandoned, validated->refuted/abandoned, refuted->open, abandoned->open"),
         epistemic_reason: z.string().optional().describe("Why this epistemic transition — recorded in status_history, required with epistemic_status"),
         status_scope: z.record(z.unknown()).optional().describe("Scope for 'validated': {env?, version?, dataset?, artifact?}; artifact (test/run id) is mandatory"),
@@ -836,6 +843,19 @@ async function startMcpServer() {
           id: params.id,
           changes: { ...params.changes, kind: params.changes.kind as NodeKind | undefined },
         });
+        // Auto-digest the new parent, parity with create_concept (§2.7): the
+        // reparent may have given the module its 5th+ eligible child.
+        let digestNote = "";
+        const newParent = params.changes.parent_id ? params.changes.parent_id : null;
+        if (newParent && !result.message.startsWith("No changes")) {
+          try {
+            const { maybeAutoDigest } = await import("./digest.js");
+            const digest = await maybeAutoDigest(db, newParent);
+            if (digest) digestNote = ` Digest built: ${digest.digestId}`;
+          } catch {
+            // digest building must never fail the update
+          }
+        }
         timeline.log({
           tool: "update_concept",
           params: { id: params.id, changed_fields: Object.keys(params.changes) },
@@ -844,7 +864,7 @@ async function startMcpServer() {
           is_error: false,
           affected_ids: [params.id],
         });
-        return { content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }] };
+        return { content: [{ type: "text" as const, text: JSON.stringify({ ...result, message: result.message + digestNote }, null, 2) }] };
       } catch (err) {
         timeline.log({
           tool: "update_concept",

@@ -76,7 +76,7 @@ describe("K-08: digest source eligibility and membership", () => {
     addNode(db, "source", { parent_id: "module" });
     const digest = await buildDigest(db, "module", { embed: false });
 
-    // Raw fixture mutation models reparent/import; updateNode does not expose parent_id.
+    // Raw fixture mutation models reparent/import; update_concept parent_id тоже репарентит (план 48).
     db.execSqlRun("UPDATE nodes SET parent_id = ? WHERE id = ?", "elsewhere", "source");
     expect(db.getNode("source")?.parent_id).toBe("elsewhere");
 

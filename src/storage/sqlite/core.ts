@@ -1317,6 +1317,8 @@ export class SqliteKnowledgeCore {
       summary?: string;
       why?: string;
       file_refs?: string[];
+      // undefined = не трогать, null = корень, строка = новый родитель.
+      parent_id?: string | null;
       // null clears the vector (used when the embed model changes and
       // reembed is pending); undefined leaves it untouched.
       embedding?: Buffer | null;
@@ -1347,6 +1349,10 @@ export class SqliteKnowledgeCore {
     if (changes.file_refs !== undefined) {
       fields.push("file_refs = @file_refs");
       values.file_refs = JSON.stringify(changes.file_refs);
+    }
+    if (changes.parent_id !== undefined) {
+      fields.push("parent_id = @parent_id");
+      values.parent_id = changes.parent_id;
     }
     if (changes.embedding !== undefined) {
       fields.push("embedding = @embedding");
