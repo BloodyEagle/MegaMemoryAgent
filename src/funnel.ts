@@ -85,9 +85,9 @@ export function computeFunnel(
   db: KnowledgeDB,
   opts?: { window?: { from: number | null; to: number } }
 ): FunnelReport {
-  const allRows = db.execSqlAll(
-    "SELECT seq, timestamp, tool, params, is_write, is_error, affected_ids FROM timeline ORDER BY seq ASC"
-  ) as TimelineRow[];
+  // План 47 S3: выборка журнала — метод ядра (`getTimelineEntries` отдаёт те
+  // же строки по seq); SQL здесь больше нет.
+  const allRows = db.getTimelineEntries();
 
   let rows: TimelineRow[];
   let windowRows: TimelineRow[];

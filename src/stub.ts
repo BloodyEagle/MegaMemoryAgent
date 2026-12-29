@@ -1,14 +1,19 @@
 import { parseJsonArrayOfStrings } from "./json-refs.js";
 
 /**
- * W4.1: узкий структурный интерфейс вместо `import type { KnowledgeDB }`.
- * stub.ts читает только execSqlAll; привязка к классу создавала цикл
- * db.ts ↔ stub.ts в файловом графе. KnowledgeDB структурно удовлетворяет
- * этому интерфейсу (execSqlAll(sql, ...params): unknown[]), поэтому вызовы
- * типа supportQualityBreakdown(db) продолжают компилироваться без импорта.
+ * W4.1 + план 47 S3: узкий структурный интерфейс вместо `import type
+ * { KnowledgeDB }`. stub.ts читает только `getSupportQualityRows`; привязка к
+ * классу создавала бы цикл core.ts ↔ stub.ts в файловом графе. Ядро
+ * структурно удовлетворяет этому интерфейсу, поэтому вызовы типа
+ * `supportQualityBreakdown(db)` продолжают компилироваться без импорта.
  */
 export interface SqlQueryReader {
-  execSqlAll(sql: string, ...params: unknown[]): unknown[];
+  getSupportQualityRows(): Array<{
+    id: string;
+    summary: string | null;
+    kind: string | null;
+    created_via: string | null;
+  }>;
 }
 
 // ---- 2.1.9 F2: опоры-заглушки не принимаются ----
@@ -156,17 +161,7 @@ export interface SupportQualityBreakdown {
  * выражаются.
  */
 export function supportQualityBreakdown(db: SqlQueryReader): SupportQualityBreakdown {
-  const rows = db.execSqlAll(
-    `SELECT nd.id, nd.summary, nd.kind, nd.created_via
-     FROM edges e JOIN nodes nd ON nd.id = e.to_id
-     WHERE e.relation = 'informed_by' AND e.removed_at IS NULL AND nd.removed_at IS NULL
-     GROUP BY nd.id, nd.summary, nd.kind, nd.created_via`
-  ) as Array<{
-    id: string;
-    summary: string | null;
-    kind: string | null;
-    created_via: string | null;
-  }>;
+  const rows = db.getSupportQualityRows();
   const out: SupportQualityBreakdown = { total: rows.length, anchors: 0, claims: 0, stubs: 0 };
   for (const r of rows) {
     if (r.created_via === "file_ref") out.anchors++;

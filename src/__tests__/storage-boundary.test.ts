@@ -30,9 +30,11 @@ const FORBIDDEN: Array<{ name: string; pattern: RegExp }> = [
   { name: "pragma(", pattern: /\.pragma\s*\(/ },
   { name: "sqlite_master", pattern: /sqlite_master/ },
   { name: "datetime('now')", pattern: /datetime\(['"]now['"]\)/ },
-  { name: "julianday", pattern: /julianday\s*\(/ },
-  { name: "INSERT OR REPLACE/IGNORE", pattern: /INSERT\s+OR\s+(?:REPLACE|IGNORE)/i },
-  { name: "ON CONFLICT", pattern: /ON\s+CONFLICT/i },
+  { name: "julianday", pattern: /\bjulianday\s*\(/ },
+  { name: "INSERT OR REPLACE/IGNORE", pattern: /\bINSERT\s+OR\s+(?:REPLACE|IGNORE)\b/i },
+  // Границы слов обязательны: без \b шаблон ловил "on conflict" внутри
+  // `functi-on c-onflictEdgeMatches`.
+  { name: "ON CONFLICT", pattern: /\bON\s+CONFLICT\b/i },
   { name: "rowid", pattern: /\browid\b/i },
 ];
 
@@ -42,27 +44,17 @@ const FORBIDDEN: Array<{ name: string; pattern: RegExp }> = [
  */
 const KNOWN_LEAKS = new Set<string>([
   "src/consolidate.ts",
-  "src/digest-priority.ts",
   "src/digest-sources.ts",
-  "src/digest.ts",
-  "src/embeddings.ts",
   "src/freshness.ts",
-  "src/funnel.ts",
-  "src/merge-conflicts.ts",
   "src/merge.ts",
   "src/migrate.ts",
   "src/next-hints.ts",
-  "src/passport.ts",
   "src/project-cli.ts",
   "src/project-transfer.ts",
   "src/provenance.ts",
-  "src/scan-expiry.ts",
   "src/search.ts",
-  "src/stub.ts",
-  "src/support-baselines.ts",
   "src/sync-apply.ts",
   "src/sync.ts",
-  "src/task-context.ts",
   "src/tools.ts",
 ]);
 

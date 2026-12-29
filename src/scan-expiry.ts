@@ -128,29 +128,11 @@ function repoTags(repoPath: string): string[] {
  */
 export function scanExpiryCandidates(db: KnowledgeDB, opts: ScanOptions = {}): ScanReport {
   const now = opts.now ?? new Date();
-  const rows = db.execSqlAll(
-    `SELECT id, kind, summary, valid_until, status, removed_at, created_at
-     FROM nodes
-     WHERE removed_at IS NULL
-     ORDER BY created_at, id`
-  ) as Array<{
-    id: string;
-    kind: string;
-    summary: string | null;
-    valid_until: string | null;
-    status: string | null;
-    removed_at: string | null;
-    created_at: string | null;
-  }>;
+  const rows = db.getExpiryScanRows();
 
-  // Исходящие живые informed_by с живыми целями — один запрос, счёт в JS
-  // (R11: направление опор; старый скрипт считал входящие).
-  const supportRows = db.execSqlAll(
-    `SELECT e.from_id AS from_id, e.to_id AS to_id
-     FROM edges e
-     JOIN nodes nd ON nd.id = e.to_id
-     WHERE e.relation = 'informed_by' AND e.removed_at IS NULL AND nd.removed_at IS NULL`
-  ) as Array<{ from_id: string; to_id: string }>;
+  // Исходящие живые informed_by с живыми целями — один запрос в ядре, счёт
+  // в JS (R11: направление опор; старый скрипт считал входящие).
+  const supportRows = db.getInformedBySupportPairs();
   const outgoingSupports = new Map<string, number>();
   for (const row of supportRows) {
     outgoingSupports.set(row.from_id, (outgoingSupports.get(row.from_id) ?? 0) + 1);

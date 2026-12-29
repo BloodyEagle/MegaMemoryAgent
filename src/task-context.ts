@@ -234,21 +234,9 @@ export function collectTaskBoost(
     return false;
   };
   // Ограниченный кандидатский набор: LIKE только сужает выборку, точность —
-  // пост-фильтр по разобранному JSON file_refs.
-  const rows = db.execSqlAll(
-    `SELECT id, name, kind, summary, file_refs, epistemic_status, created_via FROM nodes
-     WHERE removed_at IS NULL AND file_refs IS NOT NULL
-       AND (${plan.files.map(() => "file_refs LIKE ?").join(" OR ")})
-     LIMIT 40`
-  , ...plan.files.map((f) => `%${f}%`)) as Array<{
-    id: string;
-    name: string;
-    kind: string;
-    summary: string;
-    file_refs: string;
-    epistemic_status: string | null;
-    created_via: string;
-  }>;
+  // пост-фильтр по разобранному JSON file_refs. Запрос живёт в ядре
+  // (`findNodesByFileRefs`), лимит 40 сохранён.
+  const rows = db.findNodesByFileRefs(plan.files, 40);
   for (const row of rows) {
     if (excludeIds.has(row.id)) continue;
     if (!citesTaskFile(row.file_refs)) continue;

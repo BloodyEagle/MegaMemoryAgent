@@ -3197,6 +3197,286 @@ export class SqliteKnowledgeCore {
   }
 
   /**
+   * События журнала по списку инструментов — для счётчиков использования
+   * digest (`digest-priority.ts`). Список инструментов — внутренние
+   * константы, но подставляется параметрами: строка не собирается из вне.
+   */
+  getTimelineEventsForTools(tools: readonly string[]): Array<{
+    tool: string;
+    params: string;
+    is_error: number;
+    affected_ids: string;
+  }> {
+    if (tools.length === 0) return [];
+    const placeholders = tools.map(() => "?").join(", ");
+    return this.db
+      .prepare(
+        `SELECT tool, params, is_error, affected_ids FROM timeline
+         WHERE tool IN (${placeholders})`
+      )
+      .all(...tools) as Array<{
+      tool: string;
+      params: string;
+      is_error: number;
+      affected_ids: string;
+    }>;
+  }
+
+  /**
+   * id родителей, у которых есть живые дети — кандидаты на построение digest
+   * (`digest.ts`). Считает только наличие потомка, не число: число уточняет
+   * вызывающий тем же правилом отбора, что и сам digest.
+   */
+  getDigestCandidateIds(): string[] {
+    return (
+      this.db
+        .prepare(
+          `SELECT p.id AS id
+           FROM nodes p
+           JOIN nodes c ON c.parent_id = p.id AND c.removed_at IS NULL
+           WHERE p.removed_at IS NULL
+           GROUP BY p.id`
+        )
+        .all() as Array<{ id: string }>
+    ).map((row) => row.id);
+  }
+
+  /**
+   * Узлы-кандидаты по подстрокам `file_refs` (`task-context.ts`).
+   *
+   * `LIKE` здесь только сужает выборку: токенизация путей и точное
+   * совпадение — в JS вызывающего, потому что в SQL нет семантики
+   * «файл упомянут в массиве». Лимит ограничен сверху, чтобы запрос не
+   * превращался в полный скан.
+   */
+  findNodesByFileRefs(
+    files: readonly string[],
+    limit = 40
+  ): Array<{
+    id: string;
+    name: string;
+    kind: string;
+    summary: string;
+    file_refs: string;
+    epistemic_status: string | null;
+    created_via: string | null;
+  }> {
+    if (files.length === 0) return [];
+    const like = files.map(() => "file_refs LIKE ?").join(" OR ");
+    return this.db
+      .prepare(
+        `SELECT id, name, kind, summary, file_refs, epistemic_status, created_via FROM nodes
+         WHERE removed_at IS NULL AND file_refs IS NOT NULL
+           AND (${like})
+         LIMIT ?`
+      )
+      .all(...files.map((file) => `%${file}%`), limit) as Array<{
+      id: string;
+      name: string;
+      kind: string;
+      summary: string;
+      file_refs: string;
+      epistemic_status: string | null;
+      created_via: string | null;
+    }>;
+  }
+
+  /**
+   * Строки для скана просрочки (`scan-expiry.ts`): все живые узлы в стабильном
+   * порядке. Просрочку считает вызывающий по `Date.parse`, а не SQL: агент
+   * пишет `valid_until` в любом ISO-варианте, и лексикографика тут врёт.
+   */
+  getExpiryScanRows(): Array<{
+    id: string;
+    kind: string;
+    summary: string | null;
+    valid_until: string | null;
+    status: string | null;
+    removed_at: string | null;
+    created_at: string | null;
+  }> {
+    return this.db
+      .prepare(
+        `SELECT id, kind, summary, valid_until, status, removed_at, created_at
+         FROM nodes
+         WHERE removed_at IS NULL
+         ORDER BY created_at, id`
+      )
+      .all() as Array<{
+      id: string;
+      kind: string;
+      summary: string | null;
+      valid_until: string | null;
+      status: string | null;
+      removed_at: string | null;
+      created_at: string | null;
+    }>;
+  }
+
+  /**
+   * Живые `informed_by` с живой целью — пары «от кого к кому» для счётчиков
+   * исходящих опор. Направление важно: опора идёт от решения к источнику.
+   */
+  getInformedBySupportPairs(): Array<{ from_id: string; to_id: string }> {
+    return this.db
+      .prepare(
+        `SELECT e.from_id AS from_id, e.to_id AS to_id
+         FROM edges e
+         JOIN nodes nd ON nd.id = e.to_id
+         WHERE e.relation = 'informed_by' AND e.removed_at IS NULL AND nd.removed_at IS NULL`
+      )
+      .all() as Array<{ from_id: string; to_id: string }>;
+  }
+
+  /**
+   * Строки журнала с телом паспорта (`passport.ts`): только `trail_save`,
+   * только записи с маркером тела. Маркер подставляется параметром — он
+   * содержит `%` и `_`, а LIKE-экранирование здесь не нужно: маркер фиксирован
+   * и ищется как подстрока.
+   */
+  getPassportTimelineRows(
+    marker: string,
+    limit: number
+  ): Array<{ seq: number; params: string }> {
+    if (!Number.isSafeInteger(limit) || limit <= 0) {
+      throw new Error(`getPassportTimelineRows: некорректный лимит ${limit}`);
+    }
+    return this.db
+      .prepare(
+        `SELECT seq, params FROM timeline
+         WHERE tool = 'trail_save' AND params LIKE ?
+         ORDER BY seq DESC LIMIT ?`
+      )
+      .all(`%${marker}%`, limit) as Array<{ seq: number; params: string }>;
+  }
+
+  /**
+   * Перезаписать строку ребра целиком — разрешение merge-конфликта
+   * (`merge-conflicts.ts`). Меняются все содержательные поля, `id` остаётся.
+   */
+  updateEdgeRow(
+    id: number,
+    edge: {
+      from_id: string;
+      to_id: string;
+      relation: string;
+      description?: string | null;
+      created_at?: string | null;
+      merge_group?: string | null;
+      needs_merge?: number | null;
+      source_branch?: string | null;
+      merge_timestamp?: string | null;
+      removed_at?: string | null;
+      created_via?: string | null;
+      accepted_at?: string | null;
+    }
+  ): void {
+    this.db
+      .prepare(
+        `UPDATE edges SET from_id=?,to_id=?,relation=?,description=?,created_at=?,
+           merge_group=?,needs_merge=?,source_branch=?,merge_timestamp=?,removed_at=?,
+           created_via=?,accepted_at=? WHERE id=?`
+      )
+      .run(
+        edge.from_id,
+        edge.to_id,
+        edge.relation,
+        edge.description ?? null,
+        edge.created_at ?? null,
+        edge.merge_group ?? null,
+        edge.needs_merge ?? null,
+        edge.source_branch ?? null,
+        edge.merge_timestamp ?? null,
+        edge.removed_at ?? null,
+        edge.created_via ?? "unknown",
+        edge.accepted_at ?? null,
+        id
+      );
+  }
+
+  /** Рубежи `created_via` по живым рёбрам — метрика происхождения в stats. */
+  getEdgeOriginCounts(): Array<{ created_via: string; n: number }> {
+    return this.db
+      .prepare(
+        `SELECT created_via, COUNT(*) AS n FROM edges
+         WHERE removed_at IS NULL GROUP BY created_via`
+      )
+      .all() as Array<{ created_via: string; n: number }>;
+  }
+
+  /** Живые рёбра, принятые явно (`accepted_at` заполнен). */
+  countAcceptedEdges(): number {
+    return (
+      this.db
+        .prepare(
+          "SELECT COUNT(*) AS n FROM edges WHERE removed_at IS NULL AND accepted_at IS NOT NULL"
+        )
+        .get() as { n: number }
+    ).n;
+  }
+
+  /**
+   * Решения с хотя бы одной снятой опорой — метрика «подтверждение отозвано».
+   * Таблица создаётся лениво, поэтому отсутствие = 0, а не ошибка.
+   */
+  countSupersededBaselineDecisions(): number {
+    if (!this.hasSupportBaselinesTable()) return 0;
+    return (
+      this.db
+        .prepare(
+          `SELECT COUNT(DISTINCT decision_id) AS n FROM support_baselines
+           WHERE superseded_at IS NOT NULL`
+        )
+        .get() as { n: number }
+    ).n;
+  }
+
+  /**
+   * Опоры для оценки качества (`stub.ts`): id/саммари/вид/происхождение целей
+   * живых `informed_by`. `stub.ts` объявляет это  structurally-узким интерфейсом,
+   * чтобы не вводить обратный импорт core → stub → core.
+   */
+  getSupportQualityRows(): Array<{
+    id: string;
+    summary: string | null;
+    kind: string | null;
+    created_via: string | null;
+  }> {
+    return this.db
+      .prepare(
+        `SELECT nd.id, nd.summary, nd.kind, nd.created_via
+         FROM edges e JOIN nodes nd ON nd.id = e.to_id
+         WHERE e.relation = 'informed_by' AND e.removed_at IS NULL AND nd.removed_at IS NULL
+         GROUP BY nd.id, nd.summary, nd.kind, nd.created_via`
+      )
+      .all() as Array<{
+      id: string;
+      summary: string | null;
+      kind: string | null;
+      created_via: string | null;
+    }>;
+  }
+
+  /**
+   * Покрытие векторным каналом: сколько активных узлов живы и сколько из них
+   * без эмбеддинга.
+   *
+   * SQL перенесён дословно, включая `julianday`: переход на JS-гейт
+   * `isNodeExpired` — отдельное изменение поведения (он иначе трактует
+   * не-ISO `valid_until`), а этот срез обещал сохранить наблюдаемый результат.
+   */
+  getVectorCoverageCounts(): { total: number; missing: number } {
+    return this.db
+      .prepare(
+        `SELECT COUNT(*) AS total, COALESCE(SUM(embedding IS NULL), 0) AS missing FROM nodes
+         WHERE removed_at IS NULL AND status = 'active'
+           AND COALESCE(epistemic_status, '') NOT IN ('refuted', 'abandoned')
+           AND (valid_until IS NULL OR julianday(valid_until) >= julianday('now'))`
+      )
+      .get() as { total: number; missing: number };
+  }
+
+  /**
    * Метрики для `healthReport`: узлы, векторы, digest'ы (вместе с устаревшими),
    * битые id и сироты среди рёбер. Один вызов вместо шести запросов на месте.
    */

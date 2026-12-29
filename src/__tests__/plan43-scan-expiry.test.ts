@@ -49,11 +49,28 @@ function report(candidates: ScanCandidate[]): ScanReport {
   };
 }
 
-/** Минимальная утка под KnowledgeDB: два запроса скана. */
+/**
+ * Минимальная утка под KnowledgeDB: два метода скана.
+ *
+ * План 47 S3: SQL ушёл из `scan-expiry.ts` в ядро, поэтому утка отдаёт не
+ * строки по SQL-тексту, а результат двух типизированных методов. Прежняя
+ * форма (`execSqlAll` с подменой по подстроке `FROM edges`) перестала бы
+ * соответствовать контракту модуля.
+ */
 function stubDb(rows: Array<Record<string, unknown>>): KnowledgeDB {
   return {
     dbPath: "test.db",
-    execSqlAll: (sql: string) => (sql.includes("FROM edges") ? [] : rows),
+    getExpiryScanRows: () =>
+      rows as Array<{
+        id: string;
+        kind: string;
+        summary: string | null;
+        valid_until: string | null;
+        status: string | null;
+        removed_at: string | null;
+        created_at: string | null;
+      }>,
+    getInformedBySupportPairs: () => [],
   } as unknown as KnowledgeDB;
 }
 

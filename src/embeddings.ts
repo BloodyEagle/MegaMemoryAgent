@@ -279,12 +279,7 @@ export function vectorChannelState(db: KnowledgeDB, model = MODEL_NAME): VectorC
   }
   // No row published yet: reembed ran on an empty base or stopped before its first row.
   if (active.dim === 0) return { state: "off", reason: "generation_without_vectors" };
-  const coverage = db.execSqlFirst(
-    `SELECT COUNT(*) AS total, COALESCE(SUM(embedding IS NULL), 0) AS missing FROM nodes
-     WHERE removed_at IS NULL AND status = 'active'
-       AND COALESCE(epistemic_status, '') NOT IN ('refuted', 'abandoned')
-       AND (valid_until IS NULL OR julianday(valid_until) >= julianday('now'))`
-  ) as { missing: number; total: number };
+  const coverage = db.getVectorCoverageCounts();
   if (coverage.missing > 0) return { state: "partial", missing: coverage.missing, total: coverage.total };
   return { state: "on" };
 }

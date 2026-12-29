@@ -775,19 +775,12 @@ export function provenanceMetrics(
   // is joined, not reopened.
   return db.runInTransaction(() => {
     const origin = { agent: 0, auto: 0, unknown: 0 };
-    for (const r of db.execSqlAll(
-      `SELECT created_via, COUNT(*) AS n FROM edges
-       WHERE removed_at IS NULL GROUP BY created_via`
-    ) as Array<{ created_via: string; n: number }>) {
+    for (const r of db.getEdgeOriginCounts()) {
       if (r.created_via === "agent") origin.agent = r.n;
       else if (r.created_via === "auto") origin.auto = r.n;
       else origin.unknown += r.n;
     }
-    const edgesAccepted = (
-      db.execSqlFirst(
-        "SELECT COUNT(*) AS n FROM edges WHERE removed_at IS NULL AND accepted_at IS NOT NULL"
-      ) as { n: number }
-    ).n;
+    const edgesAccepted = db.countAcceptedEdges();
 
     // 2.1.2 F9: the decision scan is paginated (keyset by id, page size the
     // budget sizes) — a million decisions under a minimal budget materialize a
@@ -830,13 +823,7 @@ export function provenanceMetrics(
       if (page.length < take) break;
     }
 
-    const supersededDecisions = db.hasSupportBaselinesTable()
-      ? (
-          db.execSqlFirst(
-            `SELECT COUNT(DISTINCT decision_id) AS n FROM support_baselines WHERE superseded_at IS NOT NULL`
-          ) as { n: number }
-        ).n
-      : 0;
+    const supersededDecisions = db.countSupersededBaselineDecisions();
 
     return {
       edges_by_origin: origin,

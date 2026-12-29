@@ -180,15 +180,7 @@ function scanDigestCandidates(
   db: KnowledgeDB,
   moduleId?: string
 ): Array<{ id: string; children: number }> {
-  const ids = moduleId
-    ? [moduleId]
-    : (db.execSqlAll(
-        `SELECT p.id AS id
-         FROM nodes p
-         JOIN nodes c ON c.parent_id = p.id AND c.removed_at IS NULL
-         WHERE p.removed_at IS NULL
-         GROUP BY p.id`
-      ) as Array<{ id: string }>).map((r) => r.id);
+  const ids = moduleId ? [moduleId] : db.getDigestCandidateIds();
   return ids.map((id) => ({
     id,
     // K-08: the count that would actually be built — eligible sources only.

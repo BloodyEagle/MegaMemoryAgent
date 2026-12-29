@@ -418,12 +418,7 @@ export function findLatestPassportBody(
   db: KnowledgeDB,
   trailId: string
 ): PassportPayload | null {
-  const rows = db.execSqlAll(
-    `SELECT seq, params FROM timeline
-     WHERE tool = 'trail_save' AND params LIKE ?
-     ORDER BY seq DESC LIMIT ${PASSPORT_SCAN_LIMIT}`,
-    `%${BODY_MARKER}%`
-  ) as PassportTimelineRow[];
+  const rows = db.getPassportTimelineRows(BODY_MARKER, PASSPORT_SCAN_LIMIT);
   for (const row of rows) {
     const parsed = parsePassportRow(row);
     if (parsed?.trail_id === trailId) return parsed.body;
@@ -433,12 +428,7 @@ export function findLatestPassportBody(
 
 /** Все сохранённые тела паспортов, последние сначала (reuse-поиск, индекс P2). */
 export function findPassportBodies(db: KnowledgeDB): Array<{ trail_id: string; body: PassportPayload }> {
-  const rows = db.execSqlAll(
-    `SELECT seq, params FROM timeline
-     WHERE tool = 'trail_save' AND params LIKE ?
-     ORDER BY seq DESC LIMIT ${PASSPORT_SCAN_LIMIT}`,
-    `%${BODY_MARKER}%`
-  ) as PassportTimelineRow[];
+  const rows = db.getPassportTimelineRows(BODY_MARKER, PASSPORT_SCAN_LIMIT);
   const found: Array<{ trail_id: string; body: PassportPayload }> = [];
   for (const row of rows) {
     const parsed = parsePassportRow(row);

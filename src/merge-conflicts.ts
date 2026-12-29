@@ -64,12 +64,20 @@ export function resolveEdgeConflicts(
       if (!address || !db.getNodeIncludingRemoved(address.from_id) || !db.getNodeIncludingRemoved(address.to_id)) {
         throw new Error("Missing mapped conflict endpoints; nothing was written.");
       }
-      db.execSqlRun(
-        `UPDATE edges SET from_id=?,to_id=?,relation=?,description=?,created_at=?,merge_group=?,needs_merge=?,source_branch=?,merge_timestamp=?,removed_at=?,created_via=?,accepted_at=? WHERE id=?`,
-        address.from_id, address.to_id, selected.relation, selected.description, selected.created_at,
-        selected.merge_group, selected.needs_merge, selected.source_branch, selected.merge_timestamp,
-        selected.removed_at ?? null, selected.created_via ?? "unknown", selected.accepted_at ?? null, current.id
-      );
+      db.updateEdgeRow(current.id, {
+        from_id: address.from_id,
+        to_id: address.to_id,
+        relation: selected.relation,
+        description: selected.description,
+        created_at: selected.created_at,
+        merge_group: selected.merge_group,
+        needs_merge: selected.needs_merge,
+        source_branch: selected.source_branch,
+        merge_timestamp: selected.merge_timestamp,
+        removed_at: selected.removed_at,
+        created_via: selected.created_via,
+        accepted_at: selected.accepted_at,
+      });
       if (!db.markMergeConflictResolved(conflict.id, { prefer: input.prefer, reason: input.reason, edge_id: current.id })) {
         throw new Error("version_conflict: the conflict was already resolved; nothing was written.");
       }

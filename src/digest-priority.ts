@@ -124,10 +124,12 @@ export function computeUseCounters(
   const counters: DigestUseCounters = { opened: 0, opened_error: 0, used: 0, issued: "unavailable" };
   if (area.size === 0) return counters;
 
-  const rows = db.execSqlAll(
-    `SELECT tool, params, is_error, affected_ids FROM timeline
-     WHERE tool IN ('get_concept', 'confirm_supports', 'create_concept', 'link')`
-  ) as TimelineEventRow[];
+  const rows = db.getTimelineEventsForTools([
+    "get_concept",
+    "confirm_supports",
+    "create_concept",
+    "link",
+  ]);
   for (const row of rows) {
     const params = parseParams(row.params);
     if (row.tool === "get_concept") {
