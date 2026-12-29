@@ -2352,6 +2352,10 @@ export async function updateConcept(
     throw new Error(`Concept "${input.id}" not found.`);
   }
 
+  // "" = «не задано», паритет с createConcept; null делает узел корнем.
+  const parentId =
+    input.changes.parent_id === "" ? undefined : input.changes.parent_id;
+
   // 2.1.12 F1: срок годности — мусорная дата отклоняет всю правку; null
   // снимает срок. setNodeStatus (supersede) пишет свою дату поверх — это
   // разные оси: статусная остаётся жизненным циклом узла.
@@ -2411,6 +2415,34 @@ export async function updateConcept(
     }
 
     if (JSON.stringify([current.name, current.kind, current.summary]) !== sourceInputAtRead) throw new Error("version_conflict: concept input changed during update.");
+    // Plan 48: parent_id validation lives INSIDE the K-07 transaction on the
+    // fresh state — an await on embed happened before BEGIN IMMEDIATE, so a
+    // snapshot check here could let a concurrent update turn the new parent
+    // into a descendant of the moved node. Order matters for the message:
+    // self-parent first (the node exists, so the existence check alone would
+    // pass silently).
+    if (parentId) {
+      if (parentId === input.id) {
+        throw new Error(`Concept "${input.id}" cannot be its own parent.`);
+      }
+      if (!db.nodeExists(parentId)) {
+        throw new Error(`Parent concept "${parentId}" does not exist.`);
+      }
+      // Обход вверх от нового родителя не должен выйти на перемещаемый узел —
+      // иначе репарентинг создаст цикл. visited страхует от уже существующих
+      // циклов в данных (импорт, legacy).
+      const visited = new Set<string>();
+      let ancestorId: string | null = parentId;
+      while (ancestorId && !visited.has(ancestorId)) {
+        if (ancestorId === input.id) {
+          throw new Error(
+            `Cannot set parent of "${input.id}" to "${parentId}": it would create a cycle.`
+          );
+        }
+        visited.add(ancestorId);
+        ancestorId = db.getNode(ancestorId)?.parent_id ?? null;
+      }
+    }
     // K-07: the RESULTING state is validated like create would. A kind change
     // must not launder a placeholder summary past create-time guarantees, and
     // feature -> decision must not bypass require_support.
@@ -2486,8 +2518,12 @@ export async function updateConcept(
         input.changes.summary !== undefined && input.changes.summary !== current.summary) {
       db.recordStatusHistory(current.id, "validated", "validated", "Claim changed; previous validation retained as history.", "epistemic_status");
     }
+    const { parent_id: _ignored, ...restChanges } = input.changes;
     const updated = db.updateNode(input.id, {
-      ...input.changes,
+      ...restChanges,
+      // Нормализованное значение: "" → undefined (колонка не трогается),
+      // null → корень, строка → новый родитель.
+      parent_id: parentId,
       embedding,
       // 2.1.12 F1: undefined (поле не передано) не трогает колонку, null
       // снимает срок, строка выставляет. spread выше уже несёт значение —
@@ -2554,6 +2590,16 @@ export async function updateConcept(
     return { message: `No changes applied to "${input.id}"` };
   }
 
+  // Суффикс по фактическому состоянию после транзакции. Строгое `=== null`:
+  // «now a root» только для явного null, иначе суффикс появился бы при обычной
+  // правке без поля.
+  let reparentNote = "";
+  if (parentId) {
+    reparentNote = ` Reparented under "${parentId}".`;
+  } else if (input.changes.parent_id === null) {
+    reparentNote = " Reparented: now a root.";
+  }
+
   const validNote =
     effectiveValidUntil === undefined
       ? ""
@@ -2575,7 +2621,7 @@ export async function updateConcept(
   }
 
   return {
-    message: `Updated concept "${input.id}".${epistemicNote}${validNote}`,
+    message: `Updated concept "${input.id}".${reparentNote}${epistemicNote}${validNote}`,
     ...(warnings.length > 0 ? { warnings } : {}),
   };
 }

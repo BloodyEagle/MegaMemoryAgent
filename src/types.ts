@@ -143,6 +143,11 @@ export interface UpdateConceptInput {
     why?: string;
     file_refs?: string[];
     /**
+     * Репарентинг: строка — новый родитель, null — сделать корнем. "" и
+     * отсутствие поля оставляют родителя как есть (паритет с createConcept).
+     */
+    parent_id?: string | null;
+    /**
      * Plan 1 §5.3: epistemic transition. `reason` is mandatory together with
      * it; `validated` additionally requires `status_scope` with an `artifact`.
      */
