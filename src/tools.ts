@@ -2429,8 +2429,11 @@ export async function updateConcept(
         throw new Error(`Parent concept "${parentId}" does not exist.`);
       }
       // Обход вверх от нового родителя не должен выйти на перемещаемый узел —
-      // иначе репарентинг создаст цикл. visited страхует от уже существующих
-      // циклов в данных (импорт, legacy).
+      // иначе репарентинг создаст цикл. Ходим ВКЛЮЧАЯ мягкоудалённые
+      // (2.19.1): removeConcept не проверяет детей, удалённый промежуточный
+      // узел с живым ребёнком достижим, и остановка на нём (getNode фильтрует
+      // removed_at) проскочила бы настоящий цикл. visited страхует от уже
+      // существующих циклов в данных (импорт, legacy).
       const visited = new Set<string>();
       let ancestorId: string | null = parentId;
       while (ancestorId && !visited.has(ancestorId)) {
@@ -2440,7 +2443,7 @@ export async function updateConcept(
           );
         }
         visited.add(ancestorId);
-        ancestorId = db.getNode(ancestorId)?.parent_id ?? null;
+        ancestorId = db.getNodeIncludingRemoved(ancestorId)?.parent_id ?? null;
       }
     }
     // K-07: the RESULTING state is validated like create would. A kind change

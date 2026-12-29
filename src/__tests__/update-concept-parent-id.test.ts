@@ -203,6 +203,23 @@ describe("plan 48: update_concept parent_id", () => {
     }
   });
 
+  it("F8 [fork]: a cycle through a removed intermediate node is rejected", async () => {
+    const db = freshDb();
+    addNode(db, "root-x");
+    addNode(db, "mid-r", { parent_id: "root-x" });
+    addNode(db, "child-c", { parent_id: "mid-r" });
+    // removeConcept не проверяет детей — «удалённый узел с живым ребёнком»
+    // достижим штатно. Обход должен идти по удалённым тоже (2.19.1): getNode
+    // фильтрует removed_at и остановка на mid-r проскочила бы цикл.
+    db.softDeleteNode("mid-r", "fixture cleanup");
+    const before = sqlState(db);
+
+    await expect(updateConcept(db, { id: "root-x", changes: { parent_id: "child-c" } }))
+      .rejects.toThrow('Cannot set parent of "root-x" to "child-c": it would create a cycle.');
+
+    expect(sqlState(db)).toEqual(before);
+  });
+
   it.each(["refuted", "abandoned"] as const)(
     "F5 [fork]: a %s parent is accepted — this is a hierarchy pointer, not a support",
     async (status) => {
