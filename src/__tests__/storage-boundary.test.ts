@@ -41,7 +41,6 @@ const FORBIDDEN: Array<{ name: string; pattern: RegExp }> = [
  * `src/storage/`; появление нового имени — падение стража.
  */
 const KNOWN_LEAKS = new Set<string>([
-  "src/auto-migrate.ts",
   "src/consolidate.ts",
   "src/digest-priority.ts",
   "src/digest-sources.ts",
@@ -51,7 +50,6 @@ const KNOWN_LEAKS = new Set<string>([
   "src/funnel.ts",
   "src/merge-conflicts.ts",
   "src/merge.ts",
-  "src/migrate-schema.ts",
   "src/migrate.ts",
   "src/next-hints.ts",
   "src/passport.ts",
