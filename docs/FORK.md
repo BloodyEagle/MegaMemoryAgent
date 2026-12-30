@@ -1,7 +1,7 @@
 # MegaMemory Fork — what differs from upstream
 
 Base: upstream [0xK3vin/MegaMemory](https://github.com/0xK3vin/MegaMemory)
-v1.6.2 (MIT). This repository publishes `@bloodyeagle/megamemory` 2.5.1.
+v1.6.2 (MIT). This repository publishes `@bloodyeagle/megamemory` 2.19.1.
 Russian version: [docs/FORK.ru.md](./FORK.ru.md).
 
 ## Fork features
@@ -83,6 +83,14 @@ The server registers 25 tools: `understand`, `get_concept`, `create_concept`,
 `trail_refresh`, `trail_extend`, `slot_set`, `slot_get`, `slot_release`,
 `slot_list`, `task_add`, `task_done`, and `board`. The complete short reference is in
 the repository [README](../README.md#mcp-tools).
+
+`update_concept` accepts `changes.parent_id` (port of upstream PR #20): a string
+reparents the node, `null` makes it a root, `""`/omitted leaves the parent
+untouched, and the node's own `id` never changes. Since 2.19.1 the cycle check
+walks ancestors through soft-removed nodes — a deliberate divergence from
+upstream (upstream stops the walk at removed nodes): `remove_concept` does not
+check children, so a removed intermediate with a live child is reachable, and
+skipping it silently created a `parent_id` cycle.
 
 Two commonly misread response contracts:
 

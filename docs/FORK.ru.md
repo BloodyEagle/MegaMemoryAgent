@@ -1,7 +1,7 @@
 # MegaMemory Fork — что отличается от upstream
 
 Основа: upstream [0xK3vin/MegaMemory](https://github.com/0xK3vin/MegaMemory)
-v1.6.2 (MIT). Этот репозиторий публикует `@bloodyeagle/megamemory` 2.5.1.
+v1.6.2 (MIT). Этот репозиторий публикует `@bloodyeagle/megamemory` 2.19.1.
 English version: [docs/FORK.md](./FORK.md).
 
 ## Возможности форка
@@ -82,6 +82,15 @@ Timeline-state после неудачного scrub/SSE-init.
 `trail_refresh`, `trail_extend`, `slot_set`, `slot_get`, `slot_release`,
 `slot_list`, `task_add`, `task_done` и `board`. Полный краткий справочник — в
 [README](../README.ru.md#mcp-инструменты).
+
+`update_concept` принимает `changes.parent_id` (порт апстримового PR #20):
+строка переносит узел под другого родителя, `null` делает его корнем,
+`""`/отсутствие поля оставляют родителя как есть, собственный `id` узла
+не меняется. Начиная с 2.19.1 проверка цикла ходит предков через
+мягкоудалённые узлы — осознанное расхождение с апстримом (там обход
+останавливается на удалённых): `remove_concept` детей не проверяет,
+«удалённый промежуточный с живым ребёнком» достижим, и пропуск такого узла
+молча создавал цикл в `parent_id`.
 
 Два часто неверно читаемых response-контракта:
 
